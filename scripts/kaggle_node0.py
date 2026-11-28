@@ -39,6 +39,8 @@ if os.path.exists("/kaggle"):
 import torch
 from transformers import AutoConfig, AutoTokenizer
 
+from shardflow.orchestrator.tokenizer_utils import get_stop_token_ids
+
 from shardflow.node.layer_loader import load_layer_slice, get_num_hidden_layers
 from shardflow.node.node import PipelineNode
 from shardflow.node.draft_model import DraftSampler, rewind_kv_cache
@@ -64,27 +66,8 @@ logger = logging.getLogger("node0")
 
 
 def get_eos_token_ids(tokenizer=None, custom_eos: Optional[int] = None) -> Set[int]:
-    """Return all stop token IDs including chat turn endings (<|im_end|>, <|eot_id|>, </s>, etc.)."""
-    ids = set()
-    if tokenizer is not None:
-        if hasattr(tokenizer, "eos_token_id") and tokenizer.eos_token_id is not None:
-            if isinstance(tokenizer.eos_token_id, (list, tuple, set)):
-                ids.update(tokenizer.eos_token_id)
-            else:
-                ids.add(tokenizer.eos_token_id)
-        if hasattr(tokenizer, "all_special_ids") and tokenizer.all_special_ids:
-            for name in ["<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|end_of_text|>", "</s>", "<eos>"]:
-                try:
-                    tok_id = tokenizer.convert_tokens_to_ids(name)
-                    if tok_id is not None and isinstance(tok_id, int) and tok_id > 0 and tok_id != getattr(tokenizer, "unk_token_id", None):
-                        ids.add(tok_id)
-                except Exception:
-                    pass
-    if custom_eos is not None:
-        ids.add(custom_eos)
-    # Common end-of-turn / end-of-text IDs across Qwen, LLaMA-3, Mistral
-    ids.update({151643, 151645, 128001, 128009, 2})
-    return ids
+    """Stop token IDs for this model's tokenizer (eos + registered end-of-turn special tokens)."""
+    return get_stop_token_ids(tokenizer, custom_eos)
 
 
 class Node0Profiler:
@@ -258,7 +241,11 @@ def generate(
     """Generate tokens for a prompt through the distributed relay pipeline with error handling."""
     eos_token_ids = get_eos_token_ids(tokenizer, eos_token_id)
     session_id = f"relay_session_{int(time.time()*1000)}"
-    prompt_tokens = tokenizer.encode(prompt)
+    # Per-layer GPU/PCIe timing needs extra syncs; only pay for them when profiling
+    node.profile_forward = profiler is not None
+    # Chat templates that already start with BOS (e.g. Llama-3) must not get a second one from encode()
+    bos = getattr(tokenizer, "bos_token", None)
+    prompt_tokens = tokenizer.encode(prompt, add_special_tokens=not (bos and prompt.startswith(bos)))
     prompt_len = len(prompt_tokens)
 
     # Initialize neural draft sampler if specified
@@ -277,8 +264,21 @@ def generate(
     t_first_token = None
     generated_tokens = []
     token_history = list(prompt_tokens)
+    emitted_text = [""]
+
+    def _delta() -> str:
+        """New text since last call. Decoding the whole sequence keeps SentencePiece spaces and
+        multi-byte characters intact (per-token decode drops both); hold back a trailing partial char."""
+        full = tokenizer.decode(generated_tokens, skip_special_tokens=True)
+        if full.endswith("\ufffd"):
+            return ""
+        new_text = full[len(emitted_text[0]):]
+        emitted_text[0] = full
+        return new_text
     total_drafted = 0
     total_accepted = 0
+    total_pipelined = 0
+    total_pipelined_hits = 0
 
     if print_output:
         print(f"\nUser Prompt: \"{prompt}\"", flush=True)
@@ -296,7 +296,7 @@ def generate(
         output = node._forward(hidden_states, session_id=session_id, compute_head=False)
 
         # Transmit activation to Node 1 via relay
-        send_tensor(sock, output)
+        send_tensor(sock, output, sampling=(temperature, top_k, top_p))
 
         # Receive prefill token from Node 1
         if receiver is not None:
@@ -311,7 +311,7 @@ def generate(
             generated_tokens.append(next_token)
             token_history.append(next_token)
 
-            word = tokenizer.decode([next_token], skip_special_tokens=True)
+            word = _delta()
             if print_output and word:
                 print(word, end="", flush=True)
 
@@ -350,114 +350,124 @@ def generate(
             res = pending_responses.pop(target_round_id)
             return res
 
+        sampling = (temperature, top_k, top_p)
+        inflight = None  # child round already sent (pipelined speculation)
+
+        def _embed(token_ids):
+            t = torch.tensor([token_ids], dtype=torch.long, device=node.model_slice.device)
+            return node.model_slice.embed_tokens(t) if node.model_slice.embed_tokens is not None else t
+
+        def _make_drafts(cur_token, history):
+            if ngram_sampler is not None:
+                return ngram_sampler.find_candidates(history, k=spec_k)
+            if draft_sampler is not None:
+                return draft_sampler.generate_drafts(cur_token, k=spec_k, temperature=temperature, top_k=top_k, top_p=top_p)
+            return []
+
+        def _guess_next_round(drafts, history):
+            """(bonus guess, next K drafts) assuming every draft in this round is accepted."""
+            if ngram_sampler is not None:
+                ext = ngram_sampler.find_candidates(history + drafts, k=spec_k + 1)
+                return (ext[0], ext[1:]) if len(ext) == spec_k + 1 else (None, [])
+            if draft_sampler is not None:
+                guess = draft_sampler.predict_after_drafts()
+                if guess is None:
+                    return None, []
+                return guess, draft_sampler.generate_drafts(guess, k=spec_k, temperature=0.0)
+            return None, []
+
+        def _emit(tok):
+            generated_tokens.append(tok)
+            token_history.append(tok)
+            w = _delta()
+            if print_output and w:
+                print(w, end="", flush=True)
+            if token_callback is not None and w:
+                cur_decode = (time.perf_counter() - t_first_token) if t_first_token else 0.0
+                cur_count = len(generated_tokens)
+                token_callback(w, {
+                    "tokens": cur_count,
+                    "ttft_ms": (t_first_token - t_start) * 1000.0 if t_first_token else 0.0,
+                    "tps": (cur_count - 1) / cur_decode if (cur_decode > 0 and cur_count > 1) else 0.0,
+                    "total_drafted": total_drafted,
+                    "total_accepted": total_accepted,
+                })
+
         while step < max_tokens and not is_eos:
             if next_token in eos_token_ids:
                 break
 
             if spec_k > 0:
                 t_step_0 = time.perf_counter()
-                t_draft_0 = time.perf_counter()
-                drafts = []
                 draft_gen_ms = 0.0
-                draft_wait_ms = 0.0
+                t_fwd_0 = t_fwd_1 = time.perf_counter()
+                send_stats = {"gpu_to_cpu_ms": 0.0, "serialize_ms": 0.0, "tcp_send_ms": 0.0}
 
-                if ngram_sampler and spec_k > 0:
-                    drafts = ngram_sampler.find_candidates(token_history, k=spec_k)
-                    draft_gen_ms = (time.perf_counter() - t_draft_0) * 1000.0
-                    draft_wait_ms = 0.0
-                elif draft_sampler and spec_k > 0:
-                    drafts = draft_sampler.generate_drafts(
-                        next_token,
-                        k=spec_k,
-                        temperature=temperature,
-                        top_k=top_k,
-                        top_p=top_p,
-                    )
-                    draft_gen_ms = (time.perf_counter() - t_draft_0) * 1000.0
-                    draft_wait_ms = draft_gen_ms
-
-                if drafts:
-                    total_drafted += len(drafts)
-                    candidate_tokens = [next_token] + drafts
+                if inflight is not None:
+                    # Child round was already drafted, forwarded and sent while its parent was in flight
+                    primary_round_id, drafts, past_seq_len = inflight["round_id"], inflight["drafts"], inflight["past_seq_len"]
+                    inflight = None
+                    cache = node.kv_store.get(session_id)
                 else:
-                    candidate_tokens = [next_token]
+                    t_draft_0 = time.perf_counter()
+                    drafts = _make_drafts(next_token, token_history)
+                    draft_gen_ms = (time.perf_counter() - t_draft_0) * 1000.0
+                    cache = node.kv_store.get(session_id)
+                    past_seq_len = node._get_cache_seq_len(cache)
+                    t_fwd_0 = time.perf_counter()
+                    cand_output = node._forward(_embed([next_token] + drafts), session_id=session_id, compute_head=False)
+                    t_fwd_1 = time.perf_counter()
+                    current_round_counter += 1
+                    primary_round_id = current_round_counter
+                    send_stats = send_tensor_timed(sock, cand_output, draft_tokens=drafts, round_id=primary_round_id,
+                                                   parent_round_id=0, sampling=sampling)
+                total_drafted += len(drafts)
 
-                cand_tensor = torch.tensor([candidate_tokens], dtype=torch.long, device=node.model_slice.device)
-                if node.model_slice.embed_tokens is not None:
-                    cand_hidden = node.model_slice.embed_tokens(cand_tensor)
-                else:
-                    cand_hidden = cand_tensor
-
-                cache = node.kv_store.get(session_id)
-                past_seq_len = node._get_cache_seq_len(cache)
-
-                t_fwd_0 = time.perf_counter()
-                cand_output = node._forward(cand_hidden, session_id=session_id, compute_head=False)
-                if cand_output.is_cuda:
-                    torch.cuda.synchronize(cand_output.device)
-                t_fwd_1 = time.perf_counter()
-
-                current_round_counter += 1
-                primary_round_id = current_round_counter
-                send_stats = send_tensor_timed(sock, cand_output, draft_tokens=drafts, round_id=primary_round_id, parent_round_id=0)
+                # Pipelined speculation: while this round is on the wire, assume it is fully accepted,
+                # guess its bonus token, and send the next round now (Node 1 discards it if the guess was wrong)
+                child = None
+                if (enable_async_spec and drafts and len(drafts) == spec_k and temperature <= 0
+                        and step + 2 * (spec_k + 1) <= max_tokens and not any(d in eos_token_ids for d in drafts)):
+                    guess, child_drafts = _guess_next_round(drafts, token_history)
+                    if guess is not None and child_drafts and guess not in eos_token_ids:
+                        child_past = past_seq_len + len(drafts) + 1
+                        child_out = node._forward(_embed([guess] + child_drafts), session_id=session_id, compute_head=False)
+                        current_round_counter += 1
+                        child = {"round_id": current_round_counter, "guess": guess, "drafts": child_drafts, "past_seq_len": child_past}
+                        # Child frames carry the guessed bonus as their first draft token
+                        send_tensor_timed(sock, child_out, draft_tokens=[guess] + child_drafts, round_id=child["round_id"],
+                                          parent_round_id=primary_round_id, sampling=sampling)
+                        total_pipelined += 1
 
                 next_token, accepted_count, is_eos, recv_stats = fetch_response(primary_round_id)
                 total_accepted += max(0, accepted_count - 1)
-
                 committed_len = past_seq_len + accepted_count
-                if cache is not None:
-                    rewind_kv_cache(cache, committed_len)
 
-                if draft_sampler is not None:
-                    draft_sampler.rewind(committed_len)
+                child_valid = (child is not None and accepted_count == len(drafts) + 1
+                               and next_token == child["guess"] and not is_eos)
+                if child_valid:
+                    # Node 0's KV and the draft model already hold this round plus the child: keep them
+                    inflight = child
+                    total_pipelined_hits += 1
+                else:
+                    if child is not None:
+                        invalidated_rounds.add(child["round_id"])  # Node 1 answers it with a stale discard
+                    if cache is not None:
+                        rewind_kv_cache(cache, committed_len)
+                    if draft_sampler is not None:
+                        draft_sampler.rewind(committed_len)
 
                 hit_eos = False
-                if drafts and accepted_count > 1:
-                    for d_idx in range(accepted_count - 1):
-                        tok = drafts[d_idx]
-                        if tok in eos_token_ids:
-                            hit_eos = True
-                            is_eos = True
-                            break
-                        generated_tokens.append(tok)
-                        token_history.append(tok)
-                        w = tokenizer.decode([tok], skip_special_tokens=True)
-                        if print_output and w:
-                            print(w, end="", flush=True)
-                        if token_callback is not None and w:
-                            cur_time = time.perf_counter()
-                            cur_decode = (cur_time - t_first_token) if t_first_token else 0.0
-                            cur_count = len(generated_tokens)
-                            cur_tps = (cur_count - 1) / cur_decode if (cur_decode > 0 and cur_count > 1) else 0.0
-                            token_callback(w, {
-                                "tokens": cur_count,
-                                "ttft_ms": (t_first_token - t_start) * 1000.0 if t_first_token else 0.0,
-                                "tps": cur_tps,
-                                "total_drafted": total_drafted,
-                                "total_accepted": total_accepted,
-                            })
-
+                for tok in drafts[: max(0, accepted_count - 1)]:
+                    if tok in eos_token_ids or len(generated_tokens) >= max_tokens:
+                        hit_eos = is_eos = True
+                        break
+                    _emit(tok)
                 if not hit_eos:
-                    if next_token in eos_token_ids or is_eos:
+                    if next_token in eos_token_ids or is_eos or len(generated_tokens) >= max_tokens:
                         is_eos = True
                     else:
-                        generated_tokens.append(next_token)
-                        token_history.append(next_token)
-                        w = tokenizer.decode([next_token], skip_special_tokens=True)
-                        if print_output and w:
-                            print(w, end="", flush=True)
-                        if token_callback is not None and w:
-                            cur_time = time.perf_counter()
-                            cur_decode = (cur_time - t_first_token) if t_first_token else 0.0
-                            cur_count = len(generated_tokens)
-                            cur_tps = (cur_count - 1) / cur_decode if (cur_decode > 0 and cur_count > 1) else 0.0
-                            token_callback(w, {
-                                "tokens": cur_count,
-                                "ttft_ms": (t_first_token - t_start) * 1000.0 if t_first_token else 0.0,
-                                "tps": cur_tps,
-                                "total_drafted": total_drafted,
-                                "total_accepted": total_accepted,
-                            })
+                        _emit(next_token)
 
                 step += accepted_count
                 t_step_1 = time.perf_counter()
@@ -472,7 +482,7 @@ def generate(
                         recv_ms=recv_stats.get("tcp_recv_ms", 0.0),
                         total_ms=(t_step_1 - t_step_0) * 1000.0,
                         draft_gen_ms=draft_gen_ms,
-                        draft_wait_ms=draft_wait_ms,
+                        draft_wait_ms=draft_gen_ms,
                         gpu0_ms=fwd_bk.get("gpu0_ms", 0.0),
                         pcie_ms=fwd_bk.get("pcie_ms", 0.0),
                         gpu1_ms=fwd_bk.get("gpu1_ms", 0.0),
@@ -484,6 +494,9 @@ def generate(
                         is_spec=True,
                     )
                 if is_eos:
+                    if inflight is not None:
+                        invalidated_rounds.add(inflight["round_id"])
+                        inflight = None
                     break
 
             else:
@@ -503,7 +516,7 @@ def generate(
                 t_fwd_1 = time.perf_counter()
 
                 current_round_counter += 1
-                send_stats = send_tensor_timed(sock, output, round_id=current_round_counter, parent_round_id=0)
+                send_stats = send_tensor_timed(sock, output, round_id=current_round_counter, parent_round_id=0, sampling=(temperature, top_k, top_p))
                 next_token, _, is_eos, recv_stats = fetch_response(current_round_counter)
                 
                 if is_eos or next_token in eos_token_ids:
@@ -512,7 +525,7 @@ def generate(
 
                 generated_tokens.append(next_token)
                 token_history.append(next_token)
-                w = tokenizer.decode([next_token], skip_special_tokens=True)
+                w = _delta()
                 if print_output and w:
                     print(w, end="", flush=True)
                 if token_callback is not None and w:
@@ -553,6 +566,14 @@ def generate(
                         is_spec=False,
                     )
 
+        # Consume replies for discarded pipelined rounds so they can't be read as the next prompt's prefill token
+        while invalidated_rounds:
+            if receiver is not None:
+                _, _, _, stats = receiver.get()
+            else:
+                _, _, _, stats = recv_token_timed(sock)
+            invalidated_rounds.discard(stats.get("round_id", 0))
+
     except TimeoutError as te:
         if print_output:
             print(f"\n[ERROR] [TIMEOUT ERROR]: {te}", flush=True)
@@ -591,6 +612,8 @@ def generate(
         if total_drafted > 0:
             accept_rate = (total_accepted / total_drafted) * 100.0
             stats_str += f" | Draft Accept Rate: {accept_rate:.1f}% ({total_accepted}/{total_drafted})"
+        if total_pipelined > 0:
+            stats_str += f" | Pipelined Rounds Hit: {total_pipelined_hits}/{total_pipelined}"
         print(stats_str, flush=True)
         print("-" * 55, flush=True)
 
@@ -602,6 +625,8 @@ def generate(
         "draft_accept_rate": (total_accepted / total_drafted * 100.0) if total_drafted > 0 else None,
         "total_drafted": total_drafted,
         "total_accepted": total_accepted,
+        "pipelined_rounds": total_pipelined,
+        "pipelined_hits": total_pipelined_hits,
     }
 
 

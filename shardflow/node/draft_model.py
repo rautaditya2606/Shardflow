@@ -102,7 +102,7 @@ class DraftSampler:
         device: torch.device,
         dtype: torch.dtype = torch.float16,
         spec_k: int = 4,
-        max_cache_len: int = 1024,
+        max_cache_len: int = 2048,
         enable_cuda_graphs: bool = True,
     ):
         self.model_path = model_path
@@ -113,6 +113,8 @@ class DraftSampler:
         self.spec_k = spec_k
         self.max_cache_len = max_cache_len
         self._seq_len: int = 0
+        # Last draft token returned by generate_drafts but not yet fed through the draft model
+        self._unfed_token: Optional[int] = None
         self._is_cuda = (self.device.type == "cuda" and torch.cuda.is_available())
         self.use_cuda_graphs = self._is_cuda and enable_cuda_graphs
 
@@ -134,6 +136,7 @@ class DraftSampler:
             cache_dir=target_cache,
         ).to(self.device)
         self.model.eval()
+        self.model.requires_grad_(False)
 
         self.transformer = getattr(self.model, "model", self.model)
         self.lm_head = getattr(self.model, "lm_head", None)
@@ -148,7 +151,8 @@ class DraftSampler:
 
         if self.use_cuda_graphs:
             try:
-                self._init_cuda_graphs()
+                with torch.no_grad():
+                    self._init_cuda_graphs()
             except Exception as e:
                 logger.warning("DraftSampler: CUDA Graph capture failed (%s), falling back to DynamicCache eager mode.", e)
                 self.use_cuda_graphs = False
@@ -226,6 +230,7 @@ class DraftSampler:
         else:
             self.cache = DynamicCache()
         self._seq_len = 0
+        self._unfed_token = None
 
     @torch.inference_mode()
     def prefill(self, prompt_tokens: List[int]) -> None:
@@ -258,12 +263,59 @@ class DraftSampler:
         self._seq_len = len(prompt_tokens)
 
     def rewind(self, target_seq_len: int) -> None:
-        """Rewind draft model KV cache after speculative rejection."""
+        """
+        Set the draft KV cache to target_seq_len after verification.
+
+        generate_drafts(k) feeds the current token plus the first k-1 drafts, so when all k drafts
+        are accepted the target is one past what the draft model has seen: feed the last draft now,
+        otherwise the next round runs with a hole (static cache) or an off-by-one position (dynamic).
+        """
+        unfed, self._unfed_token = self._unfed_token, None
+        if target_seq_len == self._seq_len + 1 and unfed is not None:
+            self._feed(unfed)
+            return
+        target_seq_len = min(target_seq_len, self._seq_len)
         if self.use_cuda_graphs and self.static_cache is not None:
             rewind_static_cache(self.static_cache, target_seq_len)
         elif self.cache is not None:
             rewind_dynamic_cache(self.cache, target_seq_len)
         self._seq_len = target_seq_len
+
+    @torch.inference_mode()
+    def predict_after_drafts(self) -> Optional[int]:
+        """
+        Greedy guess of the token after the last returned draft (feeds that draft, which
+        generate_drafts left unfed). Used by pipelined speculation to start the next round
+        before the current one is verified. Returns None if there is no pending draft.
+        """
+        tok, self._unfed_token = self._unfed_token, None
+        if tok is None:
+            return None
+        out = self._feed(tok)
+        if out.dim() == 1:  # eager path returns logits
+            return int(out.argmax(-1).item())
+        return int(out.view(-1)[0].item())  # graph path returns the argmax buffer
+
+    @torch.inference_mode()
+    def _feed(self, token: int, need_logits: bool = False) -> torch.Tensor:
+        """Run one token through the draft model at position _seq_len; returns logits (eager) or the graph's argmax buffer."""
+        if not need_logits and self.use_cuda_graphs and self._decode_graph is not None:
+            self._static_input_ids.fill_(token)
+            self._static_pos_ids.fill_(self._seq_len)
+            self._static_cache_pos.fill_(self._seq_len)
+            self._decode_graph.replay()
+            self._seq_len += 1
+            return self._static_argmax
+        pos = torch.tensor([[self._seq_len]], dtype=torch.long, device=self.device)
+        out = self.model(
+            input_ids=torch.tensor([[token]], dtype=torch.long, device=self.device),
+            past_key_values=self.static_cache if self.use_cuda_graphs else self.cache,
+            position_ids=pos,
+            cache_position=pos.view(1),
+            use_cache=True,
+        )
+        self._seq_len += 1
+        return out.logits[0, -1, :]
 
     @torch.inference_mode()
     def generate_drafts(
@@ -284,16 +336,20 @@ class DraftSampler:
 
         # CUDA Graph fast path for greedy decode
         if (temperature <= 0 or temperature < 1e-8) and self.use_cuda_graphs and self._decode_graph is not None:
-            curr_tok = current_token
-            draft_tokens: List[int] = []
-            for _ in range(k):
-                self._static_input_ids.fill_(curr_tok)
-                self._static_pos_ids.fill_(self._seq_len)
-                self._static_cache_pos.fill_(self._seq_len)
+            # Feed each argmax back on-device; one host sync for all k drafts instead of one per token
+            out = torch.empty((k,), dtype=torch.long, device=self.device)
+            self._static_input_ids.fill_(current_token)
+            self._static_pos_ids.fill_(self._seq_len)
+            self._static_cache_pos.fill_(self._seq_len)
+            for i in range(k):
                 self._decode_graph.replay()
-                curr_tok = self._static_argmax[0, 0].item()
-                draft_tokens.append(curr_tok)
-                self._seq_len += 1
+                out[i : i + 1].copy_(self._static_argmax.view(1))
+                self._static_input_ids.copy_(self._static_argmax)
+                self._static_pos_ids.add_(1)
+                self._static_cache_pos.add_(1)
+            self._seq_len += k
+            draft_tokens = out.tolist()
+            self._unfed_token = draft_tokens[-1]
             return draft_tokens
 
         # Eager greedy path (fallback for CPU or non-graph mode)
@@ -318,20 +374,16 @@ class DraftSampler:
 
             if not gpu_drafts:
                 return []
-            return torch.cat(gpu_drafts, dim=-1).squeeze(0).tolist()
+            draft_tokens = torch.cat(gpu_drafts, dim=-1).squeeze(0).tolist()
+            self._unfed_token = draft_tokens[-1]
+            return draft_tokens
 
         # Sampling path (when temperature > 0)
         draft_tokens: List[int] = []
         next_tok = current_token
 
         for _ in range(k):
-            input_tensor = torch.tensor([[next_tok]], dtype=torch.long, device=self.device)
-            outputs = self.model(
-                input_ids=input_tensor,
-                past_key_values=self.cache if not self.use_cuda_graphs else self.static_cache,
-                use_cache=True,
-            )
-            logits = outputs.logits[0, -1, :]
+            logits = self._feed(next_tok, need_logits=True)
             sampled_id = sample_next_token(
                 logits,
                 temperature=temperature,
@@ -340,8 +392,8 @@ class DraftSampler:
             )
             draft_tokens.append(sampled_id)
             next_tok = sampled_id
-            self._seq_len += 1
 
+        self._unfed_token = draft_tokens[-1] if draft_tokens else None
         return draft_tokens
 
 

@@ -34,10 +34,12 @@ if os.path.exists("/kaggle"):
 import torch
 from transformers import AutoConfig, AutoTokenizer
 
+from shardflow.orchestrator.tokenizer_utils import get_stop_token_ids
+
 from shardflow.node.layer_loader import load_layer_slice, get_num_hidden_layers
 from shardflow.node.node import PipelineNode
 from shardflow.node.draft_model import rewind_kv_cache
-from shardflow.orchestrator.sampler import sample_next_token
+from shardflow.orchestrator.sampler import sample_next_token, sample_tokens_batched
 from shardflow.transport.relay import (
     RELAY_HOST,
     RELAY_PORT,
@@ -58,27 +60,8 @@ logger = logging.getLogger("node1")
 
 
 def get_eos_token_ids(tokenizer=None, custom_eos: Optional[int] = None) -> Set[int]:
-    """Return all stop token IDs including chat turn endings (<|im_end|>, <|eot_id|>, </s>, etc.)."""
-    ids = set()
-    if tokenizer is not None:
-        if hasattr(tokenizer, "eos_token_id") and tokenizer.eos_token_id is not None:
-            if isinstance(tokenizer.eos_token_id, (list, tuple, set)):
-                ids.update(tokenizer.eos_token_id)
-            else:
-                ids.add(tokenizer.eos_token_id)
-        if hasattr(tokenizer, "all_special_ids") and tokenizer.all_special_ids:
-            for name in ["<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|end_of_text|>", "</s>", "<eos>"]:
-                try:
-                    tok_id = tokenizer.convert_tokens_to_ids(name)
-                    if tok_id is not None and isinstance(tok_id, int) and tok_id > 0 and tok_id != getattr(tokenizer, "unk_token_id", None):
-                        ids.add(tok_id)
-                except Exception:
-                    pass
-    if custom_eos is not None:
-        ids.add(custom_eos)
-    # Common end-of-turn / end-of-text IDs across Qwen, LLaMA-3, Mistral
-    ids.update({151643, 151645, 128001, 128009, 2})
-    return ids
+    """Stop token IDs for this model's tokenizer (eos + registered end-of-turn special tokens)."""
+    return get_stop_token_ids(tokenizer, custom_eos)
 
 
 class Node1Profiler:
@@ -233,6 +216,7 @@ def main():
             session_id = "relay_session"
             step = 0
             last_verified_round_id = 0
+            last_bonus = None
 
             while True:
                 # 1. Receive activation tensor from Node 0 timed
@@ -244,6 +228,10 @@ def main():
 
                 round_id = recv_stats.get("round_id", 0)
                 parent_round_id = recv_stats.get("parent_round_id", 0)
+                # Sample with the settings Node 0 (UI/CLI) sent; fall back to this node's CLI args for old frames
+                temperature = recv_stats.get("temperature", args.temperature)
+                top_k = recv_stats.get("top_k", args.top_k)
+                top_p = recv_stats.get("top_p", args.top_p)
 
                 # If this is an initial prompt prefill (length > 1 and no drafts), reset KV cache and print profiler summary of previous prompt
                 if tensor.shape[1] > 1 and not drafts:
@@ -253,8 +241,13 @@ def main():
                     step = 0
                     last_verified_round_id = 0
 
-                # Check if this in-flight child was predicated on a mismatched parent round
-                if parent_round_id > 0 and parent_round_id != last_verified_round_id:
+                # Pipelined child round: first draft is Node 0's guess of the parent's bonus token.
+                # Valid only if the parent was fully accepted AND its bonus equals that guess.
+                guessed_bonus = None
+                if parent_round_id > 0 and drafts:
+                    guessed_bonus, drafts = drafts[0], drafts[1:]
+                if parent_round_id > 0 and (parent_round_id != last_verified_round_id or guessed_bonus != last_bonus):
+                    last_verified_round_id = 0
                     send_token_timed(
                         sock,
                         token_id=0,
@@ -289,13 +282,10 @@ def main():
                     accepted_tokens = []
                     next_token = None
                     is_eos = False
+                    # One host sync for all K+1 positions (was one .item() per position)
+                    cands = sample_tokens_batched(output[0], temperature=temperature, top_k=top_k, top_p=top_p)
                     for i in range(len(drafts)):
-                        cand = sample_next_token(
-                            output[0, i, :],
-                            temperature=args.temperature,
-                            top_k=args.top_k,
-                            top_p=args.top_p,
-                        )
+                        cand = cands[i]
                         if cand in eos_token_ids:
                             accepted_tokens.append(cand)
                             next_token = cand
@@ -309,12 +299,7 @@ def main():
 
                     if next_token is None:
                         # All drafts accepted; bonus sample from final candidate position
-                        next_token = sample_next_token(
-                            output[0, -1, :],
-                            temperature=args.temperature,
-                            top_k=args.top_k,
-                            top_p=args.top_p,
-                        )
+                        next_token = cands[-1]
 
                     if next_token in eos_token_ids:
                         is_eos = True
@@ -332,6 +317,7 @@ def main():
                         last_verified_round_id = round_id
                     else:
                         last_verified_round_id = 0
+                    last_bonus = next_token
 
                     t_head_1 = time.perf_counter()
                     node1_compute_ms = (t_head_1 - t_c2g_0) * 1000.0
@@ -373,6 +359,8 @@ def main():
                     t_fwd_1 = time.perf_counter()
 
                     t_head_0 = time.perf_counter()
+                    # Only the last position is sampled: skip norm + LM head over the rest of the prompt
+                    hidden_out = hidden_out[:, -1:, :]
                     if node.model_slice.norm is not None:
                         hidden_out = node.model_slice.norm(hidden_out)
                     if node.model_slice.lm_head is not None:
@@ -386,9 +374,9 @@ def main():
                     t_smpl_0 = time.perf_counter()
                     token_id = sample_next_token(
                         logits[0, -1, :],
-                        temperature=args.temperature,
-                        top_k=args.top_k,
-                        top_p=args.top_p,
+                        temperature=temperature,
+                        top_k=top_k,
+                        top_p=top_p,
                     )
                     t_smpl_1 = time.perf_counter()
 

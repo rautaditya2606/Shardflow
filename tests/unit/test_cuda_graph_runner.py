@@ -50,8 +50,12 @@ def test_cuda_graph_runner_decode_and_verify_capture():
 
     eager_cache = StaticCache(config=config, max_batch_size=1, max_cache_len=128, device=device, dtype=dtype)
     h_eager = test_input.clone()
+    # Reference must mask the unwritten static-cache slots: position 0 may only attend to key 0
+    ref_mask = torch.full((1, 1, 1, 128), torch.finfo(dtype).min, device=device, dtype=dtype)
+    ref_mask[..., 0] = 0.0
     for layer in model_slice.layers:
-        kwargs = {"position_ids": pos_ids, "past_key_values": eager_cache, "use_cache": True}
+        kwargs = {"position_ids": pos_ids, "past_key_values": eager_cache, "use_cache": True,
+                  "attention_mask": ref_mask, "cache_position": pos_ids.view(1)}
         if pos_emb is not None:
             kwargs["position_embeddings"] = pos_emb
         out = layer(h_eager, **kwargs)

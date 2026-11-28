@@ -54,6 +54,9 @@ LENGTH_PREFIX_SIZE = 8
 MSG_TENSOR = 0x01
 MSG_TOKEN = 0x02
 MSG_CONTROL = 0x03
+MSG_TENSOR_SAMPLED = 0x04  # MSG_TENSOR + sampling params (temperature, top_k, top_p)
+SAMPLING_FMT = ">fIf"
+SAMPLING_SIZE = struct.calcsize(SAMPLING_FMT)
 
 # Supported Dtypes Map
 DTYPE_MAP = {
@@ -124,7 +127,7 @@ def recvall(sock: socket.socket, n: int) -> bytes:
                     "The remote node or relay connection was terminated."
                 )
             pos += nbytes
-        return bytes(buf)
+        return buf
     except socket.timeout as e:
         raise TimeoutError(
             f"Socket timed out while waiting for data ({pos}/{n} bytes read). "
@@ -212,54 +215,58 @@ def handshake(sock: socket.socket, is_initiator: bool = True, timeout: float = 3
         sock.settimeout(orig_timeout)
 
 
+def _pack_tensor_frame(
+    cpu_tensor: torch.Tensor,
+    drafts: List[int],
+    round_id: int,
+    parent_round_id: int,
+    sampling: Optional[Tuple[float, int, float]],
+) -> bytearray:
+    tensor_bytes = cpu_tensor.view(torch.uint8).numpy()
+    dtype_code = DTYPE_REVERSE.get(cpu_tensor.dtype, 0)
+    shape = list(cpu_tensor.shape)
+    ndim = len(shape)
+    num_drafts = len(drafts)
+    sampling_len = SAMPLING_SIZE if sampling is not None else 0
+    payload_len = 1 + 4 + 4 + 2 + (8 * num_drafts) + sampling_len + 1 + (4 * ndim) + 1 + tensor_bytes.nbytes
+
+    buf = bytearray(LENGTH_PREFIX_SIZE + payload_len)
+    struct.pack_into(LENGTH_PREFIX_FMT, buf, 0, payload_len)
+    offset = LENGTH_PREFIX_SIZE
+    msg_type = MSG_TENSOR_SAMPLED if sampling is not None else MSG_TENSOR
+    struct.pack_into(">BIIH", buf, offset, msg_type, int(round_id), int(parent_round_id), num_drafts)
+    offset += 1 + 4 + 4 + 2
+    if num_drafts:
+        struct.pack_into(f">{num_drafts}q", buf, offset, *(int(d) for d in drafts))
+        offset += 8 * num_drafts
+    if sampling is not None:
+        temperature, top_k, top_p = sampling
+        struct.pack_into(SAMPLING_FMT, buf, offset, float(temperature), int(top_k), float(top_p))
+        offset += SAMPLING_SIZE
+    struct.pack_into(">B", buf, offset, ndim)
+    offset += 1
+    if ndim:
+        struct.pack_into(f">{ndim}I", buf, offset, *(int(d) for d in shape))
+        offset += 4 * ndim
+    struct.pack_into(">B", buf, offset, dtype_code)
+    offset += 1
+    buf[offset : offset + tensor_bytes.nbytes] = tensor_bytes.reshape(-1).data
+    return buf
+
+
 def send_tensor(
     sock: socket.socket,
     tensor: torch.Tensor,
     draft_tokens: Optional[List[int]] = None,
     round_id: int = 0,
     parent_round_id: int = 0,
+    sampling: Optional[Tuple[float, int, float]] = None,
 ) -> None:
     """
     Serialize and send a tensor with 8-byte big-endian length prefix framing.
+    `sampling=(temperature, top_k, top_p)` makes the receiver sample with the caller's settings.
     """
-    if tensor.is_cuda:
-        torch.cuda.synchronize(tensor.device)
-        cpu_tensor = tensor.contiguous().cpu()
-    else:
-        cpu_tensor = tensor.contiguous()
-
-    tensor_bytes = cpu_tensor.view(torch.uint8).numpy().tobytes()
-
-    dtype_code = DTYPE_REVERSE.get(cpu_tensor.dtype, 0)
-    shape = list(cpu_tensor.shape)
-    ndim = len(shape)
-
-    drafts = draft_tokens or []
-    num_drafts = len(drafts)
-
-    payload_len = 1 + 4 + 4 + 2 + (8 * num_drafts) + 1 + (4 * ndim) + 1 + len(tensor_bytes)
-
-    buf = bytearray(LENGTH_PREFIX_SIZE + payload_len)
-    struct.pack_into(LENGTH_PREFIX_FMT, buf, 0, payload_len)
-    offset = LENGTH_PREFIX_SIZE
-
-    struct.pack_into(">BIIH", buf, offset, MSG_TENSOR, int(round_id), int(parent_round_id), num_drafts)
-    offset += 1 + 4 + 4 + 2
-    for d in drafts:
-        struct.pack_into(">q", buf, offset, int(d))
-        offset += 8
-
-    struct.pack_into(">B", buf, offset, ndim)
-    offset += 1
-    for dim in shape:
-        struct.pack_into(">I", buf, offset, int(dim))
-        offset += 4
-
-    struct.pack_into(">B", buf, offset, dtype_code)
-    offset += 1
-
-    buf[offset : offset + len(tensor_bytes)] = tensor_bytes
-    sock.sendall(buf)
+    send_tensor_timed(sock, tensor, draft_tokens, round_id, parent_round_id, sampling)
 
 
 def send_tensor_timed(
@@ -268,48 +275,20 @@ def send_tensor_timed(
     draft_tokens: Optional[List[int]] = None,
     round_id: int = 0,
     parent_round_id: int = 0,
+    sampling: Optional[Tuple[float, int, float]] = None,
 ) -> dict:
     """
-    Send a length-prefixed tensor with speculative drafts, round_id, and timing metrics.
+    Send a length-prefixed tensor with speculative drafts, round_id, optional sampling params, and timing metrics.
     """
     t_start = time.perf_counter()
-    if tensor.is_cuda:
-        t_sync_0 = time.perf_counter()
-        torch.cuda.synchronize(tensor.device)
-        t_sync_1 = time.perf_counter()
-
-        t_g2c_0 = time.perf_counter()
-        cpu_tensor = tensor.contiguous().cpu()
-        t_g2c_1 = time.perf_counter()
-    else:
-        t_sync_0 = t_sync_1 = t_g2c_0 = t_g2c_1 = time.perf_counter()
-        cpu_tensor = tensor.contiguous()
+    t_sync_0 = t_sync_1 = t_start
+    t_g2c_0 = time.perf_counter()
+    # .cpu() on a CUDA tensor already waits for the producing kernels; no separate synchronize needed
+    cpu_tensor = tensor.detach().contiguous().cpu() if tensor.is_cuda else tensor.detach().contiguous()
+    t_g2c_1 = time.perf_counter()
 
     t_ser_0 = time.perf_counter()
-    tensor_bytes = cpu_tensor.view(torch.uint8).numpy().tobytes()
-    dtype_code = DTYPE_REVERSE.get(cpu_tensor.dtype, 0)
-    shape = list(cpu_tensor.shape)
-    ndim = len(shape)
-    drafts = draft_tokens or []
-    num_drafts = len(drafts)
-    payload_len = 1 + 4 + 4 + 2 + (8 * num_drafts) + 1 + (4 * ndim) + 1 + len(tensor_bytes)
-
-    buf = bytearray(LENGTH_PREFIX_SIZE + payload_len)
-    struct.pack_into(LENGTH_PREFIX_FMT, buf, 0, payload_len)
-    offset = LENGTH_PREFIX_SIZE
-    struct.pack_into(">BIIH", buf, offset, MSG_TENSOR, int(round_id), int(parent_round_id), num_drafts)
-    offset += 1 + 4 + 4 + 2
-    for d in drafts:
-        struct.pack_into(">q", buf, offset, int(d))
-        offset += 8
-    struct.pack_into(">B", buf, offset, ndim)
-    offset += 1
-    for dim in shape:
-        struct.pack_into(">I", buf, offset, int(dim))
-        offset += 4
-    struct.pack_into(">B", buf, offset, dtype_code)
-    offset += 1
-    buf[offset : offset + len(tensor_bytes)] = tensor_bytes
+    buf = _pack_tensor_frame(cpu_tensor, draft_tokens or [], round_id, parent_round_id, sampling)
     t_ser_1 = time.perf_counter()
 
     t_send_0 = time.perf_counter()
@@ -361,8 +340,8 @@ def recv_tensor_timed(
     offset = 0
     msg_type = struct.unpack_from(">B", payload, offset)[0]
     offset += 1
-    if msg_type != MSG_TENSOR:
-        raise ValueError(f"Expected MSG_TENSOR (0x01), got msg_type={msg_type}")
+    if msg_type not in (MSG_TENSOR, MSG_TENSOR_SAMPLED):
+        raise ValueError(f"Expected MSG_TENSOR (0x01/0x04), got msg_type={msg_type}")
 
     round_id = 0
     parent_round_id = 0
@@ -374,11 +353,13 @@ def recv_tensor_timed(
         num_drafts = struct.unpack_from(">H", payload, offset)[0]
         offset += 2
 
-    draft_tokens: List[int] = []
-    for _ in range(num_drafts):
-        d = struct.unpack_from(">q", payload, offset)[0]
-        draft_tokens.append(d)
-        offset += 8
+    draft_tokens: List[int] = list(struct.unpack_from(f">{num_drafts}q", payload, offset)) if num_drafts else []
+    offset += 8 * num_drafts
+
+    sampling = None
+    if msg_type == MSG_TENSOR_SAMPLED:
+        sampling = struct.unpack_from(SAMPLING_FMT, payload, offset)
+        offset += SAMPLING_SIZE
 
     ndim = struct.unpack_from(">B", payload, offset)[0]
     offset += 1
@@ -392,8 +373,8 @@ def recv_tensor_timed(
     offset += 1
     torch_dtype = dtype or DTYPE_MAP.get(dtype_code, torch.float16)
 
-    tensor_data = payload[offset:]
-    tensor = torch.frombuffer(tensor_data, dtype=torch_dtype).reshape(shape_dims).clone()
+    # payload is a fresh bytearray owned by this call, so the tensor can view it without extra copies
+    tensor = torch.frombuffer(memoryview(payload)[offset:], dtype=torch_dtype).reshape(shape_dims)
     t_deser_1 = time.perf_counter()
 
     timings = {
@@ -403,6 +384,8 @@ def recv_tensor_timed(
         "round_id": round_id,
         "parent_round_id": parent_round_id,
     }
+    if sampling is not None:
+        timings["temperature"], timings["top_k"], timings["top_p"] = float(sampling[0]), int(sampling[1]), float(sampling[2])
     return tensor, draft_tokens, timings
 
 

@@ -59,8 +59,6 @@ class CUDAGraphRunner:
         self._static_decode_in: Optional[torch.Tensor] = None
         self._static_decode_out: Optional[torch.Tensor] = None
         self._static_decode_pos: Optional[torch.Tensor] = None
-        self._static_decode_cos: Optional[torch.Tensor] = None
-        self._static_decode_sin: Optional[torch.Tensor] = None
         # ponytail: cache_position must be a static in-place buffer so graph replay
         # writes to the correct KV slot — derived tensors freeze at capture position 0
         self._static_decode_cache_pos: Optional[torch.Tensor] = None
@@ -69,8 +67,6 @@ class CUDAGraphRunner:
         self._static_verify_in: Optional[torch.Tensor] = None
         self._static_verify_out: Optional[torch.Tensor] = None
         self._static_verify_pos: Optional[torch.Tensor] = None
-        self._static_verify_cos: Optional[torch.Tensor] = None
-        self._static_verify_sin: Optional[torch.Tensor] = None
         self._static_verify_cache_pos: Optional[torch.Tensor] = None
 
         # Static Cache dedicated to graph capture
@@ -86,99 +82,20 @@ class CUDAGraphRunner:
     def capture(self, static_cache: StaticCache) -> bool:
         """
         Capture CUDA Graphs for [1, 1, D] and [1, K+1, D] forward passes.
+
+        Everything that depends on the position (RoPE cos/sin and the attention mask) is computed
+        inside the graph from the static position/cache_position buffers, so replay only has to
+        write those buffers. The mask is required: without it SDPA attends to every one of the
+        max_cache_len slots (decode) or uses top-left causal alignment (verify), both of which
+        give wrong outputs.
         """
         if not self.enabled:
             logger.info("CUDA Graphs disabled or running on non-CUDA device.")
             return False
 
         try:
-            logger.info("Capturing CUDA Graphs on %s (hidden_size=%d, spec_k=%d)...", self.device, self.hidden_size, self.spec_k)
-            self._capture_cache = static_cache
-
-            # 1. Capture Decode Graph [1, 1, D]
-            self._static_decode_in = torch.zeros((1, 1, self.hidden_size), device=self.device, dtype=self.dtype)
-            self._static_decode_pos = torch.zeros((1, 1), device=self.device, dtype=torch.long)
-            # Static cache_position buffer — must be updated in-place before every replay
-            self._static_decode_cache_pos = torch.zeros((1,), device=self.device, dtype=torch.long)
-
-            if self.rotary_emb is not None:
-                try:
-                    pos_emb = self.rotary_emb(self._static_decode_in, self._static_decode_pos)
-                    if isinstance(pos_emb, (tuple, list)) and len(pos_emb) == 2:
-                        self._static_decode_cos = torch.zeros_like(pos_emb[0])
-                        self._static_decode_sin = torch.zeros_like(pos_emb[1])
-                except Exception as e:
-                    logger.debug("rotary_emb static buffer init exception: %s", e)
-
-            # Warmup on side stream
-            s = torch.cuda.Stream(device=self.device)
-            s.wait_stream(torch.cuda.current_stream(device=self.device))
-            with torch.cuda.stream(s):
-                for _ in range(3):
-                    if self._static_decode_cos is not None and self.rotary_emb is not None:
-                        cos, sin = self.rotary_emb(self._static_decode_in, self._static_decode_pos)
-                        self._static_decode_cos.copy_(cos)
-                        self._static_decode_sin.copy_(sin)
-                    self._static_decode_out = self._forward_eager(
-                        self._static_decode_in,
-                        self._static_decode_pos,
-                        self._capture_cache,
-                        cache_position=self._static_decode_cache_pos,
-                    )
-            torch.cuda.current_stream(device=self.device).wait_stream(s)
-
-            # Capture Decode Graph
-            self._decode_graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(self._decode_graph, stream=s):
-                self._static_decode_out = self._forward_eager(
-                    self._static_decode_in,
-                    self._static_decode_pos,
-                    self._capture_cache,
-                    cache_position=self._static_decode_cache_pos,
-                )
-
-            # 2. Capture Verify Graph [1, K+1, D]
-            verify_len = self.spec_k + 1
-            self._static_verify_in = torch.zeros((1, verify_len, self.hidden_size), device=self.device, dtype=self.dtype)
-            self._static_verify_pos = torch.arange(verify_len, device=self.device, dtype=torch.long).unsqueeze(0)
-            self._static_verify_cache_pos = torch.arange(verify_len, device=self.device, dtype=torch.long)
-
-            if self.rotary_emb is not None:
-                try:
-                    pos_emb = self.rotary_emb(self._static_verify_in, self._static_verify_pos)
-                    if isinstance(pos_emb, (tuple, list)) and len(pos_emb) == 2:
-                        self._static_verify_cos = torch.zeros_like(pos_emb[0])
-                        self._static_verify_sin = torch.zeros_like(pos_emb[1])
-                except Exception as e:
-                    logger.debug("verify rotary_emb static buffer init exception: %s", e)
-
-            with torch.cuda.stream(s):
-                for _ in range(3):
-                    if self._static_verify_cos is not None and self.rotary_emb is not None:
-                        cos, sin = self.rotary_emb(self._static_verify_in, self._static_verify_pos)
-                        self._static_verify_cos.copy_(cos)
-                        self._static_verify_sin.copy_(sin)
-                    self._static_verify_out = self._forward_eager(
-                        self._static_verify_in,
-                        self._static_verify_pos,
-                        self._capture_cache,
-                        cache_position=self._static_verify_cache_pos,
-                    )
-            torch.cuda.current_stream(device=self.device).wait_stream(s)
-
-            self._verify_graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(self._verify_graph, stream=s):
-                self._static_verify_out = self._forward_eager(
-                    self._static_verify_in,
-                    self._static_verify_pos,
-                    self._capture_cache,
-                    cache_position=self._static_verify_cache_pos,
-                )
-
-            self.is_captured = True
-            logger.info("CUDA Graphs successfully captured for decode [1, 1, D] and verify [1, %d, D]!", verify_len)
-            return True
-
+            with torch.no_grad():
+                return self._capture(static_cache)
         except Exception as e:
             logger.warning("CUDA Graph capture failed (falling back to eager execution): %s", e)
             self.is_captured = False
@@ -186,42 +103,64 @@ class CUDAGraphRunner:
             self._verify_graph = None
             return False
 
+    def _capture(self, static_cache: StaticCache) -> bool:
+        logger.info("Capturing CUDA Graphs on %s (hidden_size=%d, spec_k=%d)...", self.device, self.hidden_size, self.spec_k)
+        self._capture_cache = static_cache
+        max_len = static_cache.get_max_cache_shape() if hasattr(static_cache, "get_max_cache_shape") else static_cache.max_cache_len
+        self._key_idx = torch.arange(int(max_len), device=self.device, dtype=torch.long).view(1, -1)
+
+        s = torch.cuda.Stream(device=self.device)
+
+        # 1. Decode graph [1, 1, D]
+        self._static_decode_in = torch.zeros((1, 1, self.hidden_size), device=self.device, dtype=self.dtype)
+        self._static_decode_pos = torch.zeros((1, 1), device=self.device, dtype=torch.long)
+        self._static_decode_cache_pos = self._static_decode_pos.view(1)
+        self._decode_graph, self._static_decode_out = self._capture_one(
+            s, self._static_decode_in, self._static_decode_pos, self._static_decode_cache_pos
+        )
+
+        # 2. Verify graph [1, K+1, D]
+        verify_len = self.spec_k + 1
+        self._verify_base = torch.arange(verify_len, device=self.device, dtype=torch.long)
+        self._static_verify_in = torch.zeros((1, verify_len, self.hidden_size), device=self.device, dtype=self.dtype)
+        self._static_verify_pos = self._verify_base.clone().unsqueeze(0)
+        self._static_verify_cache_pos = self._static_verify_pos.view(verify_len)
+        self._verify_graph, self._static_verify_out = self._capture_one(
+            s, self._static_verify_in, self._static_verify_pos, self._static_verify_cache_pos
+        )
+
+        # Capture warmups wrote garbage K/V into the slot; clear it before real use
+        static_cache.reset()
+        self.is_captured = True
+        logger.info("CUDA Graphs successfully captured for decode [1, 1, D] and verify [1, %d, D]!", verify_len)
+        return True
+
+    def _capture_one(self, stream, static_in, static_pos, static_cache_pos):
+        stream.wait_stream(torch.cuda.current_stream(device=self.device))
+        with torch.cuda.stream(stream):
+            for _ in range(3):
+                self._forward_eager(static_in, static_pos, self._capture_cache, static_cache_pos)
+        torch.cuda.current_stream(device=self.device).wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            static_out = self._forward_eager(static_in, static_pos, self._capture_cache, static_cache_pos)
+        return graph, static_out
+
     def replay_decode(self, hidden_states: torch.Tensor, position: int) -> torch.Tensor:
-        """Replay captured decode graph for [1, 1, D] with dynamic RoPE positioning."""
+        """Replay captured decode graph for [1, 1, D] at absolute position `position`."""
         if not self.is_captured or self._decode_graph is None:
             raise RuntimeError("Decode graph not captured")
-
         self._static_decode_in.copy_(hidden_states)
-        self._static_decode_pos.fill_(position)
-        # ponytail: update cache_position in-place so KV writes go to correct slot
-        self._static_decode_cache_pos.fill_(position)
-
-        # Update static RoPE cos/sin buffers dynamically before graph replay
-        if self._static_decode_cos is not None and self.rotary_emb is not None:
-            cos, sin = self.rotary_emb(self._static_decode_in, self._static_decode_pos)
-            self._static_decode_cos.copy_(cos)
-            self._static_decode_sin.copy_(sin)
-
+        self._static_decode_pos.fill_(position)  # cache_position is a view of this buffer
         self._decode_graph.replay()
         return self._static_decode_out
 
     def replay_verify(self, hidden_states: torch.Tensor, start_position: int) -> torch.Tensor:
-        """Replay captured verify graph for [1, K+1, D] with dynamic RoPE positioning."""
+        """Replay captured verify graph for [1, K+1, D] starting at absolute position `start_position`."""
         if not self.is_captured or self._verify_graph is None:
             raise RuntimeError("Verify graph not captured")
-
-        verify_len = hidden_states.shape[1]
         self._static_verify_in.copy_(hidden_states)
-        for i in range(verify_len):
-            self._static_verify_pos[0, i] = start_position + i
-            # ponytail: update cache_position in-place so verify KV writes land correctly
-            self._static_verify_cache_pos[i] = start_position + i
-
-        if self._static_verify_cos is not None and self.rotary_emb is not None:
-            cos, sin = self.rotary_emb(self._static_verify_in, self._static_verify_pos)
-            self._static_verify_cos.copy_(cos)
-            self._static_verify_sin.copy_(sin)
-
+        torch.add(self._verify_base, int(start_position), out=self._static_verify_cache_pos)
         self._verify_graph.replay()
         return self._static_verify_out
 
@@ -232,29 +171,26 @@ class CUDAGraphRunner:
         cache: Optional[StaticCache],
         cache_position: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Internal eager forward pass used during graph capture."""
+        """Eager forward used for warmup and graph capture (all position-dependent tensors derive from the buffers)."""
         h = hidden_states
-        seq_len = hidden_states.shape[1]
+        if cache_position is None:
+            cache_position = position_ids.view(-1)
 
-        # Use the static position embeddings buffers if available
         pos_emb = None
-        if seq_len == 1 and self._static_decode_cos is not None and self._static_decode_sin is not None:
-            pos_emb = (self._static_decode_cos, self._static_decode_sin)
-        elif seq_len == self.spec_k and self._static_verify_cos is not None and self._static_verify_sin is not None:
-            pos_emb = (self._static_verify_cos, self._static_verify_sin)
-        elif self.rotary_emb is not None:
+        if self.rotary_emb is not None:
             try:
                 pos_emb = self.rotary_emb(h, position_ids)
             except Exception:
                 pos_emb = None
 
-        # ponytail: use the passed-in static cache_position buffer (updated in-place before replay)
-        # so the graph writes KV entries to the correct advancing slot — never derive from position_ids
-        if cache_position is None:
-            cache_position = position_ids.squeeze(0)
+        # Additive causal mask over the full static cache: query i (absolute position p_i) sees keys 0..p_i
+        allowed = self._key_idx <= cache_position.view(-1, 1)
+        mask = torch.zeros(allowed.shape, device=h.device, dtype=h.dtype).masked_fill_(~allowed, torch.finfo(h.dtype).min)
+        mask = mask.view(1, 1, allowed.shape[0], allowed.shape[1])
 
         for layer in self.layers:
             kwargs = {
+                "attention_mask": mask,
                 "position_ids": position_ids,
                 "past_key_values": cache,
                 "use_cache": True,

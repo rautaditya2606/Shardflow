@@ -28,7 +28,7 @@ from shardflow.node.layer_loader import load_layer_slice, ModelSlice
 from shardflow.node.kv_cache import KVCacheStore
 from shardflow.node.cuda_graph import CUDAGraphRunner
 from shardflow.node.draft_model import DraftSampler, rewind_kv_cache
-from shardflow.orchestrator.sampler import sample_next_token
+from shardflow.orchestrator.sampler import sample_next_token, sample_tokens_batched
 from shardflow.transport.connection import NodeServer, NodeClient
 from shardflow.transport.http_node import HTTPNodeClient, HTTPNodeServer
 from shardflow.transport.protocol import (
@@ -363,6 +363,7 @@ class PipelineNode:
             hidden_states,
             session_id=msg.session_id,
             compute_head=msg.sample_on_node if self.is_last_node else False,
+            head_last_only=not msg.draft_tokens,
         )
 
         if self.is_last_node:
@@ -374,13 +375,9 @@ class PipelineNode:
                     drafts = msg.draft_tokens
                     accepted_tokens = []
                     next_token = None
+                    cands = sample_tokens_batched(output[0], temperature=msg.temperature, top_k=msg.top_k, top_p=msg.top_p)
                     for i in range(len(drafts)):
-                        cand = sample_next_token(
-                            output[0, i, :],
-                            temperature=msg.temperature,
-                            top_k=msg.top_k,
-                            top_p=msg.top_p,
-                        )
+                        cand = cands[i]
                         if cand == drafts[i]:
                             accepted_tokens.append(drafts[i])
                         else:
@@ -389,12 +386,7 @@ class PipelineNode:
 
                     if next_token is None:
                         # All K drafts verified; bonus sample from final candidate position (K)
-                        next_token = sample_next_token(
-                            output[0, -1, :],
-                            temperature=msg.temperature,
-                            top_k=msg.top_k,
-                            top_p=msg.top_p,
-                        )
+                        next_token = cands[-1]
 
                     accepted_count = len(accepted_tokens) + 1
 
@@ -568,6 +560,7 @@ class PipelineNode:
                     hidden_states,
                     session_id=session_id,
                     compute_head=is_final_chunk if self.is_last_node else False,
+                    head_last_only=True,
                 )
 
                 if self.is_last_node:
@@ -658,14 +651,15 @@ class PipelineNode:
                         # Single-node mode with speculative decoding
                         accepted_tokens = []
                         corrected = None
+                        cands = sample_tokens_batched(output[0], temperature=temperature, top_k=top_k, top_p=top_p)
                         for i in range(len(drafts)):
-                            cand = sample_next_token(output[0, i, :], temperature=temperature, top_k=top_k, top_p=top_p)
+                            cand = cands[i]
                             if cand == drafts[i]:
                                 accepted_tokens.append(drafts[i])
                             else:
                                 corrected = cand
                                 break
-                        next_token = corrected if corrected is not None else sample_next_token(output[0, -1, :], temperature=temperature, top_k=top_k, top_p=top_p)
+                        next_token = corrected if corrected is not None else cands[-1]
                         accepted_count = len(accepted_tokens) + 1
                         if cache is not None:
                             rewind_kv_cache(cache, past_seq_len + accepted_count)
@@ -835,9 +829,11 @@ class PipelineNode:
         hidden_states: torch.Tensor,
         session_id: str,
         compute_head: bool = True,
+        head_last_only: bool = False,
     ) -> torch.Tensor:
         """
         Run hidden states through this node's layers with KV caching and CUDA Graph replay.
+        head_last_only: apply norm + LM head to the last position only (prefill / plain decode).
 
         Args:
             hidden_states: [batch, seq_len, hidden_dim]
@@ -885,15 +881,11 @@ class PipelineNode:
                 try:
                     max_len = cache.get_max_cache_shape() if hasattr(cache, "get_max_cache_shape") else getattr(cache, "max_cache_len", None)
                     if max_len is not None:
-                        key_len = int(max_len)
-                        causal_mask = torch.full(
-                            (1, 1, seq_len, key_len),
-                            float("-inf"),
-                            device=device,
-                            dtype=hidden_states.dtype,
-                        )
-                        for i in range(seq_len):
-                            causal_mask[0, 0, i, : past_seq_len + i + 1] = 0.0
+                        key_idx = torch.arange(int(max_len), device=device).view(1, -1)
+                        allowed = key_idx <= position_ids.view(-1, 1)
+                        causal_mask = torch.zeros(allowed.shape, device=device, dtype=hidden_states.dtype)
+                        causal_mask.masked_fill_(~allowed, torch.finfo(hidden_states.dtype).min)
+                        causal_mask = causal_mask.view(1, 1, seq_len, -1)
                 except Exception as e:
                     logger.debug("StaticCache causal mask construction fallback: %s", e)
             elif seq_len > 1:
@@ -959,13 +951,17 @@ class PipelineNode:
             dev1_time = 0.0
             t_sub0 = time.perf_counter()
 
+            # Layer devices are fixed after load: resolve once instead of list(layer.parameters()) per layer per token
+            if getattr(self, "_layer_devices", None) is None:
+                self._layer_devices = [next(l.parameters()).device if any(True for _ in l.parameters()) else None
+                                       for l in self.model_slice.layers]
+            profile = getattr(self, "profile_forward", False)
+
             # Run through each layer with direct kwargs
-            for layer in self.model_slice.layers:
-                layer_params = list(layer.parameters())
-                if layer_params:
-                    layer_dev = layer_params[0].device
+            for layer, layer_dev in zip(self.model_slice.layers, self._layer_devices):
+                if layer_dev is not None:
                     if hidden_states.device != layer_dev:
-                        if hidden_states.is_cuda:
+                        if profile and hidden_states.is_cuda:
                             torch.cuda.synchronize(hidden_states.device)
                         t_sub1 = time.perf_counter()
                         dev0_time += (t_sub1 - t_sub0) * 1000.0
@@ -981,7 +977,7 @@ class PipelineNode:
                                 position_embeddings[0].to(layer_dev),
                                 position_embeddings[1].to(layer_dev),
                             )
-                        if hidden_states.is_cuda:
+                        if profile and hidden_states.is_cuda:
                             torch.cuda.synchronize(hidden_states.device)
                         t_pcie1 = time.perf_counter()
                         pcie_time += (t_pcie1 - t_pcie0) * 1000.0
@@ -1004,7 +1000,8 @@ class PipelineNode:
                 else:
                     hidden_states = layer_output
 
-            if hidden_states.is_cuda:
+            # Timing syncs only when profiling; otherwise let the caller's .cpu()/sample be the sync point
+            if profile and hidden_states.is_cuda:
                 torch.cuda.synchronize(hidden_states.device)
             t_sub_end = time.perf_counter()
             dev1_time += (t_sub_end - t_sub0) * 1000.0
@@ -1025,6 +1022,8 @@ class PipelineNode:
 
         # If last node and compute_head requested, apply final norm and LM head
         if self.is_last_node and compute_head:
+            if head_last_only:
+                hidden_states = hidden_states[:, -1:, :]
             if self.model_slice.norm is not None:
                 norm_dev = next(self.model_slice.norm.parameters()).device
                 if hidden_states.device != norm_dev:

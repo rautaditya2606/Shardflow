@@ -773,6 +773,13 @@ def load_layer_slice(
         allocated = torch.cuda.memory_allocated(target_device) / 1e9
         logger.info("GPU VRAM after slice load: %.2f GB", allocated)
 
+    # Inference only: weights copied into to_empty() params keep requires_grad=True, which makes every
+    # forward outside inference_mode (graph capture, embed/LM-head calls in the runners) record autograd
+    # state. Measured: graph capture on 11 TinyLlama layers held 1.43 GB extra VRAM because of this.
+    for module in (extracted_layers, norm, lm_head, embed_tokens, rotary_emb):
+        if module is not None:
+            module.requires_grad_(False)
+
     return ModelSlice(
         layers=extracted_layers,
         config=config,

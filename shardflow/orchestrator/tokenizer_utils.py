@@ -65,3 +65,51 @@ def load_tokenizer(model_path: str) -> Any:
         tokenizer.eos_token_id,
     )
     return tokenizer
+
+
+_END_TOKEN_NAMES = ("<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|end_of_text|>", "</s>", "<eos>", "<end_of_turn>")
+
+
+def get_stop_token_ids(tokenizer: Any = None, custom_eos: int | None = None) -> set[int]:
+    """
+    Stop token IDs for this tokenizer only: its eos id(s), the generation_config eos ids,
+    and known end-of-turn names that are registered as special tokens.
+
+    Never adds hardcoded IDs from other model families: a Llama-3 EOS id is an ordinary
+    word piece in Qwen's vocab (and Qwen's id 2 is '#'), which silently truncates output.
+    """
+    ids: set[int] = set()
+    if tokenizer is None:
+        if custom_eos is not None:
+            ids.add(int(custom_eos))
+        return ids
+
+    def _add(v: Any) -> None:
+        if isinstance(v, (list, tuple, set)):
+            for x in v:
+                _add(x)
+        elif isinstance(v, int) and v >= 0:
+            ids.add(v)
+
+    _add(getattr(tokenizer, "eos_token_id", None))
+
+    try:
+        from transformers import GenerationConfig  # noqa: PLC0415
+        gen_cfg = GenerationConfig.from_pretrained(tokenizer.name_or_path)
+        _add(gen_cfg.eos_token_id)
+    except Exception:
+        pass
+
+    special_ids = set(getattr(tokenizer, "all_special_ids", []) or [])
+    special_ids.update(getattr(tokenizer, "added_tokens_decoder", {}) or {})
+    for name in _END_TOKEN_NAMES:
+        try:
+            tok_id = tokenizer.convert_tokens_to_ids(name)
+        except Exception:
+            continue
+        if isinstance(tok_id, int) and tok_id in special_ids and tok_id != getattr(tokenizer, "unk_token_id", None):
+            ids.add(tok_id)
+
+    if custom_eos is not None and 0 <= int(custom_eos) < len(tokenizer):
+        ids.add(int(custom_eos))
+    return ids
