@@ -15,6 +15,8 @@ import torch
 import torch.nn as nn
 from transformers.cache_utils import StaticCache
 
+from shardflow.node.kv_cache import cache_buckets
+
 logger = logging.getLogger(__name__)
 
 
@@ -108,63 +110,91 @@ class CUDAGraphRunner:
     def _capture(self, static_cache: StaticCache) -> bool:
         logger.info("Capturing CUDA Graphs on %s (hidden_size=%d, spec_k=%d)...", self.device, self.hidden_size, self.spec_k)
         self._capture_cache = static_cache
-        max_len = static_cache.get_max_cache_shape() if hasattr(static_cache, "get_max_cache_shape") else static_cache.max_cache_len
-        self._key_idx = torch.arange(int(max_len), device=self.device, dtype=torch.long).view(1, -1)
+        max_len = int(static_cache.get_max_cache_shape() if hasattr(static_cache, "get_max_cache_shape") else static_cache.max_cache_len)
+        # Attention-length buckets need a cache that can hand out a prefix view; a plain StaticCache gets one full-length bucket
+        self.buckets = cache_buckets(max_len) if hasattr(static_cache, "attend_len") else [max_len]
+        self._max_len = max_len
+        self._key_idx_by_bucket = {b: torch.arange(b, device=self.device, dtype=torch.long).view(1, -1) for b in self.buckets}
 
         s = torch.cuda.Stream(device=self.device)
+        self._pool = None  # graphs never run concurrently, so they share one memory pool
 
-        # 1. Decode graph [1, 1, D]
+        # Static inputs are shared by every bucket of the same length
         self._static_decode_in = torch.zeros((1, 1, self.hidden_size), device=self.device, dtype=self.dtype)
         self._static_decode_pos = torch.zeros((1, 1), device=self.device, dtype=torch.long)
         self._static_decode_cache_pos = self._static_decode_pos.view(1)
-        self._decode_graph, self._static_decode_out = self._capture_one(
-            s, self._static_decode_in, self._static_decode_pos, self._static_decode_cache_pos
-        )
-
-        # 2. Verify graphs [1, L, D] for each configured length
+        verify_bufs = {}
         for verify_len in self.verify_lengths:
             base = torch.arange(verify_len, device=self.device, dtype=torch.long)
-            static_in = torch.zeros((1, verify_len, self.hidden_size), device=self.device, dtype=self.dtype)
             static_pos = base.clone().unsqueeze(0)
-            static_cache_pos = static_pos.view(verify_len)
-            graph, static_out = self._capture_one(s, static_in, static_pos, static_cache_pos)
-            self._verify_graphs[verify_len] = (graph, static_in, static_cache_pos, static_out, base)
-            static_cache.reset()
+            verify_bufs[verify_len] = (
+                torch.zeros((1, verify_len, self.hidden_size), device=self.device, dtype=self.dtype),
+                static_pos, static_pos.view(verify_len), base,
+            )
+
+        self._decode_graphs = {}  # bucket -> (graph, static_out)
+        self._verify_graphs = {}  # length -> {bucket: (graph, static_in, static_cache_pos, static_out, base)}
+        try:
+            for bucket in self.buckets:
+                if hasattr(static_cache, "attend_len"):
+                    static_cache.attend_len = bucket
+                self._decode_graphs[bucket] = self._capture_one(
+                    s, self._static_decode_in, self._static_decode_pos, self._static_decode_cache_pos, bucket
+                )
+                for verify_len, (static_in, static_pos, static_cache_pos, base) in verify_bufs.items():
+                    graph, static_out = self._capture_one(s, static_in, static_pos, static_cache_pos, bucket)
+                    self._verify_graphs.setdefault(verify_len, {})[bucket] = (graph, static_in, static_cache_pos, static_out, base)
+                static_cache.reset()
+        finally:
+            if hasattr(static_cache, "attend_len"):
+                static_cache.attend_len = None
+
+        self._decode_graph, self._static_decode_out = self._decode_graphs[self.buckets[-1]]
         if self.spec_k + 1 in self._verify_graphs:  # keep the old single-graph attributes populated
-            self._verify_graph = self._verify_graphs[self.spec_k + 1][0]
+            self._verify_graph = self._verify_graphs[self.spec_k + 1][self.buckets[-1]][0]
 
         # Capture warmups wrote garbage K/V into the slot; clear it before real use
         static_cache.reset()
         self.is_captured = True
-        logger.info("CUDA Graphs successfully captured for decode [1, 1, D] and verify lengths %s!", self.verify_lengths)
+        logger.info("CUDA Graphs captured: decode + verify lengths %s, attention buckets %s", self.verify_lengths, self.buckets)
         return True
 
-    def _capture_one(self, stream, static_in, static_pos, static_cache_pos):
+    def _capture_one(self, stream, static_in, static_pos, static_cache_pos, bucket):
         stream.wait_stream(torch.cuda.current_stream(device=self.device))
         with torch.cuda.stream(stream):
             for _ in range(3):
-                self._forward_eager(static_in, static_pos, self._capture_cache, static_cache_pos)
+                self._forward_eager(static_in, static_pos, self._capture_cache, static_cache_pos, bucket)
         torch.cuda.current_stream(device=self.device).wait_stream(stream)
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
-            static_out = self._forward_eager(static_in, static_pos, self._capture_cache, static_cache_pos)
+        with torch.cuda.graph(graph, stream=stream, pool=self._pool):
+            static_out = self._forward_eager(static_in, static_pos, self._capture_cache, static_cache_pos, bucket)
+        if self._pool is None:
+            self._pool = graph.pool()
         return graph, static_out
 
+    def _bucket_for(self, needed: int) -> int:
+        for b in self.buckets:
+            if b >= needed:
+                return b
+        return self.buckets[-1]
+
     def replay_decode(self, hidden_states: torch.Tensor, position: int) -> torch.Tensor:
-        """Replay captured decode graph for [1, 1, D] at absolute position `position`."""
-        if not self.is_captured or self._decode_graph is None:
+        """Replay the decode graph for [1, 1, D] at absolute position `position` (smallest bucket that fits)."""
+        if not self.is_captured or not self._decode_graphs:
             raise RuntimeError("Decode graph not captured")
+        graph, static_out = self._decode_graphs[self._bucket_for(int(position) + 1)]
         self._static_decode_in.copy_(hidden_states)
         self._static_decode_pos.fill_(position)  # cache_position is a view of this buffer
-        self._decode_graph.replay()
-        return self._static_decode_out
+        graph.replay()
+        return static_out
 
     def replay_verify(self, hidden_states: torch.Tensor, start_position: int) -> torch.Tensor:
-        """Replay the captured verify graph for [1, L, D] starting at absolute position `start_position`."""
-        entry = self._verify_graphs.get(hidden_states.shape[1]) if self.is_captured else None
-        if entry is None:
-            raise RuntimeError(f"Verify graph not captured for length {hidden_states.shape[1]}")
-        graph, static_in, static_cache_pos, static_out, base = entry
+        """Replay the verify graph for [1, L, D] starting at absolute position `start_position`."""
+        seq_len = hidden_states.shape[1]
+        by_bucket = self._verify_graphs.get(seq_len) if self.is_captured else None
+        if not by_bucket:
+            raise RuntimeError(f"Verify graph not captured for length {seq_len}")
+        graph, static_in, static_cache_pos, static_out, base = by_bucket[self._bucket_for(int(start_position) + seq_len)]
         static_in.copy_(hidden_states)
         torch.add(base, int(start_position), out=static_cache_pos)
         graph.replay()
@@ -176,6 +206,7 @@ class CUDAGraphRunner:
         position_ids: torch.Tensor,
         cache: Optional[StaticCache],
         cache_position: Optional[torch.Tensor] = None,
+        bucket: Optional[int] = None,
     ) -> torch.Tensor:
         """Eager forward used for warmup and graph capture (all position-dependent tensors derive from the buffers)."""
         h = hidden_states
@@ -189,8 +220,9 @@ class CUDAGraphRunner:
             except Exception:
                 pos_emb = None
 
-        # Additive causal mask over the full static cache: query i (absolute position p_i) sees keys 0..p_i
-        allowed = self._key_idx <= cache_position.view(-1, 1)
+        # Additive causal mask over the bucket's key slots: query i (absolute position p_i) sees keys 0..p_i
+        key_idx = self._key_idx_by_bucket[bucket if bucket is not None else self.buckets[-1]]
+        allowed = key_idx <= cache_position.view(-1, 1)
         mask = torch.zeros(allowed.shape, device=h.device, dtype=h.dtype).masked_fill_(~allowed, torch.finfo(h.dtype).min)
         mask = mask.view(1, 1, allowed.shape[0], allowed.shape[1])
 

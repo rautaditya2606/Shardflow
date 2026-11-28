@@ -18,6 +18,51 @@ from transformers import AutoConfig
 
 logger = logging.getLogger(__name__)
 
+# Attention-length buckets for static caches. A CUDA graph captured for bucket B attends to the
+# first B cache slots only, so a short conversation doesn't pay for all max_cache_len slots
+# (measured on Qwen2.5-0.5B: 16.4 ms/token attending 2048 slots vs 11.7 ms at 256).
+CACHE_BUCKETS = (256, 512, 1024, 2048)
+
+
+def cache_buckets(max_len: int) -> list:
+    """Buckets usable with a cache of max_len slots (always ends with max_len itself)."""
+    return [b for b in CACHE_BUCKETS if b < max_len] + [int(max_len)]
+
+
+def pick_bucket(needed: int, max_len: int) -> int:
+    """Smallest bucket that holds `needed` positions (falls back to max_len)."""
+    for b in cache_buckets(max_len):
+        if b >= needed:
+            return b
+    return int(max_len)
+
+
+class BucketedStaticCache(StaticCache):
+    """
+    StaticCache whose attention reads only the first `attend_len` slots (None = all).
+
+    The backing tensors stay full size and fixed in memory, so CUDA graphs captured with
+    different attend_len values share one cache; update() returns a sliced view and
+    get_mask_sizes() reports the matching mask width to Hugging Face's mask builder.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.attend_len: Optional[int] = None
+
+    def update(self, key_states, value_states, layer_idx, cache_kwargs=None):
+        keys, values = super().update(key_states, value_states, layer_idx, cache_kwargs)
+        n = self.attend_len
+        if n is not None and n < keys.shape[2]:
+            return keys[:, :, :n], values[:, :, :n]
+        return keys, values
+
+    def get_mask_sizes(self, cache_position, layer_idx):
+        kv_length, kv_offset = super().get_mask_sizes(cache_position, layer_idx)
+        if self.attend_len is not None:
+            kv_length = min(kv_length, self.attend_len)
+        return kv_length, kv_offset
+
 
 class StaticKVSlot:
     """
@@ -46,7 +91,7 @@ class StaticKVSlot:
         # Pre-allocate StaticCache on target device
         # ponytail: pass device/dtype/max_batch_size via kwargs for forward-compat with
         # newer transformers that moved these params out of the explicit signature
-        self.cache = StaticCache(
+        self.cache = BucketedStaticCache(
             config=config,
             max_cache_len=max_seq_len,
             device=self.device,

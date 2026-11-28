@@ -25,7 +25,7 @@ from typing import Optional
 import torch
 
 from shardflow.node.layer_loader import load_layer_slice, ModelSlice
-from shardflow.node.kv_cache import KVCacheStore
+from shardflow.node.kv_cache import KVCacheStore, pick_bucket
 from shardflow.node.cuda_graph import CUDAGraphRunner
 from shardflow.node.draft_model import DraftSampler, rewind_kv_cache
 from shardflow.orchestrator.sampler import sample_next_token, sample_tokens_batched
@@ -883,7 +883,12 @@ class PipelineNode:
                 try:
                     max_len = cache.get_max_cache_shape() if hasattr(cache, "get_max_cache_shape") else getattr(cache, "max_cache_len", None)
                     if max_len is not None:
-                        key_idx = torch.arange(int(max_len), device=device).view(1, -1)
+                        key_len = int(max_len)
+                        if hasattr(cache, "attend_len"):
+                            # Attend only to the smallest bucket that holds this chunk (reset after the layers run)
+                            key_len = pick_bucket(past_seq_len + seq_len, key_len)
+                            cache.attend_len = key_len
+                        key_idx = torch.arange(key_len, device=device).view(1, -1)
                         allowed = key_idx <= position_ids.view(-1, 1)
                         causal_mask = torch.zeros(allowed.shape, device=device, dtype=hidden_states.dtype)
                         causal_mask.masked_fill_(~allowed, torch.finfo(hidden_states.dtype).min)
@@ -1014,6 +1019,9 @@ class PipelineNode:
                 "gpu1_ms": dev1_time if pcie_time > 0 else 0.0,
                 "total_fwd_ms": dev0_time + pcie_time + dev1_time,
             }
+
+            if hasattr(cache, "attend_len"):
+                cache.attend_len = None
 
             # Eager path: StaticCache._seen_tokens is not updated by layer.forward();
             # manually advance it so get_seq_length() returns the correct next position
