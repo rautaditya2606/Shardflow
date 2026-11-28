@@ -1093,9 +1093,20 @@ def main():
 
     # 4. Connect to Relay and perform handshake with Node 1
     logger.info("Connecting to TCP relay at %s:%d ...", args.relay_host, args.relay_port)
-    sock = connect_to_relay(host=args.relay_host, port=args.relay_port, auth_byte=AUTH_BYTE)
-    logger.info("[OK] Connected to relay. Executing READY handshake with Node 1...")
-    handshake(sock)
+    # The relay pairs connections in arrival order, so a dead socket left behind by a stopped node
+    # (e.g. a Kaggle session that timed out) gets paired with us and closed. Retry like Node 1 does.
+    for attempt in range(1, 6):
+        sock = connect_to_relay(host=args.relay_host, port=args.relay_port, auth_byte=AUTH_BYTE)
+        logger.info("[OK] Connected to relay. Executing READY handshake with Node 1 (attempt %d)...", attempt)
+        try:
+            handshake(sock)
+            break
+        except ConnectionError as e:
+            sock.close()
+            if attempt == 5:
+                raise
+            logger.warning("Handshake failed (%s); probably paired with a stale relay socket. Retrying in 3s...", e)
+            time.sleep(3.0)
     logger.info(" HANDSHAKE COMPLETE! Cluster is paired and ready for inference.")
 
     receiver = AsyncTokenReceiver(sock) if use_async_recv else None
