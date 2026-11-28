@@ -142,6 +142,25 @@ End-to-end results after the fixes (every row matches HF greedy token for token)
 - **Result:** 18.13 TPS average over 128 tokens (21.76 / 18.49 / 14.13; average K 5.9 / 6.3 / 4.2). That is below fixed K=4 (20.45).
 - **Why:** with the draft at about 9 ms per token, each extra draft costs more than it gains. `--adaptive-k` stays off by default, and **fixed K=4 is the best measured setting on T4**. Adaptive K should be revisited once the draft model is faster, using a gentler growth rule.
 
+**Attention-length buckets (commit `f223947`), measured on the same T4 setup:**
+- **The change:** static caches used to attend over all 2048 slots on every step. Graphs are now captured per bucket (256/512/1024/2048) on a shared cache, and the smallest bucket that fits is used. This applies to the draft model and to both nodes.
+- **Draft model:** 16.4 → 11.9 ms per token at short context (RTX 3050). On the T4 run, draft time per round fell from 35 ms to 24 ms.
+
+| Config (3 prompts × 128 tokens) | Before buckets | With buckets |
+|---|---|---|
+| K=4, graphs + async on both nodes | 20.45 avg / 23.30 max | **26.13 avg / 29.63 max** |
+| K=8, adaptive K | 18.13 avg / 21.76 max | 23.88 avg / 28.76 max |
+
+- **Same output:** the K=4 rows produced identical output (123 rounds, 3.11 tokens/round, 52.8% accept), so the gain is speed only.
+- **Best setting:** fixed K=4 is still the best.
+- **Relay retry (commit `4af9dba`):** Node 0 now retries the relay handshake. The relay pairs connections in arrival order, so a dead socket left by a stopped or timed-out node was getting paired with the next Node 0, which then failed.
+
+**Tree speculation: assessed, not built.**
+- **Gain estimate from these numbers:** a "top-2 leaf" tree (the draft's second-choice token at each depth) adds tokens only when the main chain fails and the alternative was right. When that happens it saves one bonus token, since the target's correction token is already emitted for free. That is roughly +0.2 tokens per round (about +5%).
+- **Fuller trees:** branching cost more draft forwards; draft time is the cost being cut here.
+- **Cost of building it:** a tree attention mask inside the CUDA graphs, depth-based positions, KV compaction of the accepted path on both nodes (static and dynamic caches), and a protocol change.
+- **When it becomes worth it:** only with a much stronger drafter (EAGLE/Medusa-style head) or batched branch drafting.
+
 **Next bottlenecks:**
 1. **Draft generation:** still about 9 ms per token for the 0.5B draft on T4. It should be about 3 ms if bandwidth-bound, so it is worth profiling.
 2. **Network:** both nodes were in Iowa but traffic went through an Ohio relay (about 43 ms RTT). A relay in the same region, or a direct connection, would remove most of that.
