@@ -126,6 +126,7 @@ def main():
     parser.add_argument("--eos-token-id", type=int, default=151643, help="EOS token ID")
     parser.add_argument("--cuda-graphs", action="store_true", default=False, help="Enable CUDA Graphs and Static KV cache")
     parser.add_argument("--no-cuda-graphs", action="store_false", dest="cuda_graphs", help="Disable CUDA Graphs and use DynamicCache fallback (default)")
+    parser.add_argument("--max-spec-k", type=int, default=8, help="Largest K Node 0 may send; verify CUDA graphs are captured for lengths 2..K+1 (default: 8)")
     parser.add_argument("--static-kv", action="store_true", default=False, help="Enable Static KV cache on GPU")
     parser.add_argument("--no-static-kv", action="store_false", dest="static_kv", help="Disable Static KV cache")
     args = parser.parse_args()
@@ -186,6 +187,7 @@ def main():
         is_first_node=False,
         is_last_node=True,
         enable_cuda_graphs=enable_cuda_graphs,
+        graph_verify_lengths=list(range(2, args.max_spec_k + 2)),
     )
     node.kv_store.enable_static_cache = enable_static_kv
 

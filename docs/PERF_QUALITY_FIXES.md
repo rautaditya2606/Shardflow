@@ -98,6 +98,51 @@ End-to-end results after the fixes (every row matches HF greedy token for token)
 
 - **Caveats:** the gain depends on how often rounds are fully accepted. With the 0.5B neural draft (README: ~65% hit rate) it should land between these two rows, but I have not measured it. Output was identical to HF greedy in every run.
 
+## Results on real Kaggle T4s (2026-11-28)
+
+**Setup:**
+- Qwen2.5-7B-Instruct in fp16, branch `perf-quality-fixes` (commit `b63c2dc`), torch 2.10 (cu128), transformers 4.57.1.
+- Node 0: 2× T4. Layers 0–14 on cuda:0, Qwen2.5-0.5B draft on cuda:1, K=4.
+- Node 1: layers 14–28 + LM head on one T4.
+- Both Kaggle sessions were in Council Bluffs, Iowa. The relay is on EC2 us-east-2. Measured network RTT ≈ 43 ms.
+- `--benchmark`: 3 fixed prompts × 128 tokens, greedy.
+
+| Run | Node 0 | Node 1 | Avg TPS | Max TPS | Avg TTFT |
+|---|---|---|---|---|---|
+| 1 | eager, sync spec | eager | 12.14 | 13.83 | 617 ms |
+| 2 | CUDA graphs, sync spec | eager | 15.96 | 17.71 | 164 ms |
+| 3 | CUDA graphs, `--async-spec` | eager | 19.90 | 23.02 | 168 ms |
+| 4 | CUDA graphs, `--async-spec` | CUDA graphs + static KV | **20.45** | **23.30** | 170 ms |
+
+**Correctness:** all four runs gave identical output: 123 spec rounds, 3.11 tokens/round, 52.8% bonus accept, and the same text. The graph paths on both nodes and the pipelined speculation therefore change speed only, not tokens.
+
+**Pipelining:** in Run 3, prompt 1 ran at 21.97 TPS with 17 of 34 pipelined rounds used.
+
+**Per-round profile:**
+- Draft generation: 124 ms (eager) → 72 ms (draft CUDA graph) → about 35 ms with async, where part of it overlaps the network wait.
+- Node 0's 14 layers: 36 ms eager vs about 42 ms as a graph. The static cache attends over all 2048 slots, so the graph is not faster for the big model's layers. The win comes from the draft graph.
+- Node 1: about 41 ms for its 14 layers. The LM head is now 0.2–0.5 ms per token.
+
+**Reference:** the September run of the old code in the same notebook (eager, K=4, one prompt, 256 tokens) reported 9.08 TPS with a 37.7% draft accept rate. Different prompt length, so it is not a strict comparison.
+
+**Where the README's 28.10 TPS came from:** it was a single-prompt peak at K=8 over 63 tokens. The same config reproduces it on this branch (graphs + async, K=8, `--max-tokens 64`):
+
+| Prompt | README (Aug 19) | This branch | Accept |
+|---|---|---|---|
+| Quantum entanglement | 28.10 | **31.12** | 86.1% (7.89 tok/round) |
+| Fibonacci DP | 19.13 | 17.88 | 48.1% |
+| Pipeline parallelism | 13.69 | 11.18 | 25.0% |
+| Average | 20.31 | 20.06 | |
+
+- **Prompt dependence:** TPS mostly tracks how predictable the text is for the 0.5B draft. The opening of a well-known explanation is near-perfectly drafted, and the number falls on harder text.
+- **K=8 at 128 tokens:** 16.26 TPS average, below K=4's 20.45. K=8 drafts cost about 87 ms per round, and Node 1 runs the 9-token verify eagerly because its graph was captured for K+1=5.
+
+**Next bottlenecks:**
+0. **Choice of K:** choose K per round from recent acceptance (adaptive K), and let Node 1 capture its verify graph for the K actually used (it currently always captures K=4).
+1. **Draft generation:** still about 9 ms per token for the 0.5B draft on T4. It should be about 3 ms if bandwidth-bound, so it is worth profiling.
+2. **Network:** both nodes were in Iowa but traffic went through an Ohio relay (about 43 ms RTT). A relay in the same region, or a direct connection, would remove most of that.
+3. **Node 0 static cache:** the static-cache attention length should match the real context instead of always being 2048.
+
 ## Corrections to my earlier review
 - I said the static KV cache allocates every model layer on every node. With transformers 4.57, `StaticCache` allocates lazily, and only the node's own layers got storage (11 of 22). What remains true is that `rewind_static_cache` / `reset` loop over all layer entries, which costs a few launches and no memory.
 

@@ -32,8 +32,12 @@ class CUDAGraphRunner:
         spec_k: int = 4,
         rotary_emb: Optional[nn.Module] = None,
         enabled: bool = True,
+        verify_lengths: Optional[list] = None,
     ):
         self.layers = layers
+        # Multi-token lengths to capture verify graphs for (default: just K+1). Adaptive K and
+        # n-gram drafts produce varying lengths; any length without a graph falls back to eager.
+        self.verify_lengths = sorted({int(n) for n in (verify_lengths or [spec_k + 1]) if int(n) > 1})
         self.hidden_size = hidden_size
         self.device = torch.device(device)
         self.dtype = dtype
@@ -63,11 +67,8 @@ class CUDAGraphRunner:
         # writes to the correct KV slot — derived tensors freeze at capture position 0
         self._static_decode_cache_pos: Optional[torch.Tensor] = None
 
-        # Static IO Buffers for Verify [1, K, D]
-        self._static_verify_in: Optional[torch.Tensor] = None
-        self._static_verify_out: Optional[torch.Tensor] = None
-        self._static_verify_pos: Optional[torch.Tensor] = None
-        self._static_verify_cache_pos: Optional[torch.Tensor] = None
+        # length -> (graph, static_in, static_cache_pos, static_out, base_arange)
+        self._verify_graphs: dict = {}
 
         # Static Cache dedicated to graph capture
         self._capture_cache: Optional[StaticCache] = None
@@ -77,7 +78,7 @@ class CUDAGraphRunner:
         """Return True if a graph exists for this sequence length."""
         if not self.enabled or not self.is_captured:
             return False
-        return seq_len == 1 or seq_len == (self.spec_k + 1)
+        return seq_len == 1 or seq_len in self._verify_graphs
 
     def capture(self, static_cache: StaticCache) -> bool:
         """
@@ -101,6 +102,7 @@ class CUDAGraphRunner:
             self.is_captured = False
             self._decode_graph = None
             self._verify_graph = None
+            self._verify_graphs = {}
             return False
 
     def _capture(self, static_cache: StaticCache) -> bool:
@@ -119,20 +121,22 @@ class CUDAGraphRunner:
             s, self._static_decode_in, self._static_decode_pos, self._static_decode_cache_pos
         )
 
-        # 2. Verify graph [1, K+1, D]
-        verify_len = self.spec_k + 1
-        self._verify_base = torch.arange(verify_len, device=self.device, dtype=torch.long)
-        self._static_verify_in = torch.zeros((1, verify_len, self.hidden_size), device=self.device, dtype=self.dtype)
-        self._static_verify_pos = self._verify_base.clone().unsqueeze(0)
-        self._static_verify_cache_pos = self._static_verify_pos.view(verify_len)
-        self._verify_graph, self._static_verify_out = self._capture_one(
-            s, self._static_verify_in, self._static_verify_pos, self._static_verify_cache_pos
-        )
+        # 2. Verify graphs [1, L, D] for each configured length
+        for verify_len in self.verify_lengths:
+            base = torch.arange(verify_len, device=self.device, dtype=torch.long)
+            static_in = torch.zeros((1, verify_len, self.hidden_size), device=self.device, dtype=self.dtype)
+            static_pos = base.clone().unsqueeze(0)
+            static_cache_pos = static_pos.view(verify_len)
+            graph, static_out = self._capture_one(s, static_in, static_pos, static_cache_pos)
+            self._verify_graphs[verify_len] = (graph, static_in, static_cache_pos, static_out, base)
+            static_cache.reset()
+        if self.spec_k + 1 in self._verify_graphs:  # keep the old single-graph attributes populated
+            self._verify_graph = self._verify_graphs[self.spec_k + 1][0]
 
         # Capture warmups wrote garbage K/V into the slot; clear it before real use
         static_cache.reset()
         self.is_captured = True
-        logger.info("CUDA Graphs successfully captured for decode [1, 1, D] and verify [1, %d, D]!", verify_len)
+        logger.info("CUDA Graphs successfully captured for decode [1, 1, D] and verify lengths %s!", self.verify_lengths)
         return True
 
     def _capture_one(self, stream, static_in, static_pos, static_cache_pos):
@@ -156,13 +160,15 @@ class CUDAGraphRunner:
         return self._static_decode_out
 
     def replay_verify(self, hidden_states: torch.Tensor, start_position: int) -> torch.Tensor:
-        """Replay captured verify graph for [1, K+1, D] starting at absolute position `start_position`."""
-        if not self.is_captured or self._verify_graph is None:
-            raise RuntimeError("Verify graph not captured")
-        self._static_verify_in.copy_(hidden_states)
-        torch.add(self._verify_base, int(start_position), out=self._static_verify_cache_pos)
-        self._verify_graph.replay()
-        return self._static_verify_out
+        """Replay the captured verify graph for [1, L, D] starting at absolute position `start_position`."""
+        entry = self._verify_graphs.get(hidden_states.shape[1]) if self.is_captured else None
+        if entry is None:
+            raise RuntimeError(f"Verify graph not captured for length {hidden_states.shape[1]}")
+        graph, static_in, static_cache_pos, static_out, base = entry
+        static_in.copy_(hidden_states)
+        torch.add(base, int(start_position), out=static_cache_pos)
+        graph.replay()
+        return static_out
 
     def _forward_eager(
         self,

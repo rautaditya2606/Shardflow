@@ -66,6 +66,7 @@ class PipelineNode:
         spec_k: int = 4,
         next_node_url: Optional[str] = None,
         http_port: Optional[int] = None,
+        graph_verify_lengths: Optional[list] = None,
     ):
         self.model_slice = model_slice
         self.is_first_node = is_first_node
@@ -112,6 +113,7 @@ class PipelineNode:
             spec_k=spec_k,
             rotary_emb=model_slice.rotary_emb,
             enabled=enable_cuda_graphs,
+            verify_lengths=graph_verify_lengths,
         )
 
         # Speculative Decoding Draft Sampler on Node 0 (ponytail: lazy local draft generation)
@@ -866,7 +868,7 @@ class PipelineNode:
             # (frozen at prefill end) and all KV writes land on the same slot → gibberish.
             if cache is not None and hasattr(cache, "_seen_tokens"):
                 cache._seen_tokens = past_seq_len + 1
-        elif seq_len == (self.graph_runner.spec_k + 1) and self.graph_runner.can_use_graph(seq_len):
+        elif seq_len > 1 and self.graph_runner.can_use_graph(seq_len):
             # ponytail: fast CUDA Graph replay for speculative verification of K candidate tokens
             hidden_states = self.graph_runner.replay_verify(hidden_states, past_seq_len)
             if cache is not None and hasattr(cache, "_seen_tokens"):

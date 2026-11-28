@@ -237,6 +237,8 @@ def generate(
     spec_window: int = 1,
     token_callback: Optional[Callable[[str, dict], None]] = None,
     print_output: bool = True,
+    adaptive_k: bool = False,
+    min_spec_k: int = 2,
 ) -> dict:
     """Generate tokens for a prompt through the distributed relay pipeline with error handling."""
     eos_token_ids = get_eos_token_ids(tokenizer, eos_token_id)
@@ -352,28 +354,31 @@ def generate(
 
         sampling = (temperature, top_k, top_p)
         inflight = None  # child round already sent (pipelined speculation)
+        # Adaptive K: grow after fully accepted rounds, shrink after mostly rejected ones
+        k_cur = max(min_spec_k, spec_k // 2) if adaptive_k else spec_k
+        k_history = []
 
         def _embed(token_ids):
             t = torch.tensor([token_ids], dtype=torch.long, device=node.model_slice.device)
             return node.model_slice.embed_tokens(t) if node.model_slice.embed_tokens is not None else t
 
-        def _make_drafts(cur_token, history):
+        def _make_drafts(cur_token, history, k):
             if ngram_sampler is not None:
-                return ngram_sampler.find_candidates(history, k=spec_k)
+                return ngram_sampler.find_candidates(history, k=k)
             if draft_sampler is not None:
-                return draft_sampler.generate_drafts(cur_token, k=spec_k, temperature=temperature, top_k=top_k, top_p=top_p)
+                return draft_sampler.generate_drafts(cur_token, k=k, temperature=temperature, top_k=top_k, top_p=top_p)
             return []
 
-        def _guess_next_round(drafts, history):
-            """(bonus guess, next K drafts) assuming every draft in this round is accepted."""
+        def _guess_next_round(drafts, history, k):
+            """(bonus guess, next k drafts) assuming every draft in this round is accepted."""
             if ngram_sampler is not None:
-                ext = ngram_sampler.find_candidates(history + drafts, k=spec_k + 1)
-                return (ext[0], ext[1:]) if len(ext) == spec_k + 1 else (None, [])
+                ext = ngram_sampler.find_candidates(history + drafts, k=k + 1)
+                return (ext[0], ext[1:]) if len(ext) == k + 1 else (None, [])
             if draft_sampler is not None:
                 guess = draft_sampler.predict_after_drafts()
                 if guess is None:
                     return None, []
-                return guess, draft_sampler.generate_drafts(guess, k=spec_k, temperature=0.0)
+                return guess, draft_sampler.generate_drafts(guess, k=k, temperature=0.0)
             return None, []
 
         def _emit(tok):
@@ -410,7 +415,7 @@ def generate(
                     cache = node.kv_store.get(session_id)
                 else:
                     t_draft_0 = time.perf_counter()
-                    drafts = _make_drafts(next_token, token_history)
+                    drafts = _make_drafts(next_token, token_history, k_cur)
                     draft_gen_ms = (time.perf_counter() - t_draft_0) * 1000.0
                     cache = node.kv_store.get(session_id)
                     past_seq_len = node._get_cache_seq_len(cache)
@@ -426,9 +431,9 @@ def generate(
                 # Pipelined speculation: while this round is on the wire, assume it is fully accepted,
                 # guess its bonus token, and send the next round now (Node 1 discards it if the guess was wrong)
                 child = None
-                if (enable_async_spec and drafts and len(drafts) == spec_k and temperature <= 0
-                        and step + 2 * (spec_k + 1) <= max_tokens and not any(d in eos_token_ids for d in drafts)):
-                    guess, child_drafts = _guess_next_round(drafts, token_history)
+                if (enable_async_spec and drafts and len(drafts) == k_cur and temperature <= 0
+                        and step + 2 * (k_cur + 1) <= max_tokens and not any(d in eos_token_ids for d in drafts)):
+                    guess, child_drafts = _guess_next_round(drafts, token_history, k_cur)
                     if guess is not None and child_drafts and guess not in eos_token_ids:
                         child_past = past_seq_len + len(drafts) + 1
                         child_out = node._forward(_embed([guess] + child_drafts), session_id=session_id, compute_head=False)
@@ -442,6 +447,12 @@ def generate(
                 next_token, accepted_count, is_eos, recv_stats = fetch_response(primary_round_id)
                 total_accepted += max(0, accepted_count - 1)
                 committed_len = past_seq_len + accepted_count
+                if adaptive_k and drafts:
+                    k_history.append(len(drafts))
+                    if accepted_count - 1 >= len(drafts):
+                        k_cur = min(spec_k, k_cur + 2)
+                    elif accepted_count - 1 < len(drafts) // 2:
+                        k_cur = max(min_spec_k, k_cur - 1)
 
                 child_valid = (child is not None and accepted_count == len(drafts) + 1
                                and next_token == child["guess"] and not is_eos)
@@ -614,6 +625,8 @@ def generate(
             stats_str += f" | Draft Accept Rate: {accept_rate:.1f}% ({total_accepted}/{total_drafted})"
         if total_pipelined > 0:
             stats_str += f" | Pipelined Rounds Hit: {total_pipelined_hits}/{total_pipelined}"
+        if adaptive_k and k_history:
+            stats_str += f" | Avg K: {sum(k_history) / len(k_history):.1f}"
         print(stats_str, flush=True)
         print("-" * 55, flush=True)
 
@@ -721,6 +734,7 @@ def launch_gradio_ui(
                     receiver=receiver,
                     enable_async_spec=args.async_spec,
                     spec_window=args.spec_window,
+                    adaptive_k=args.adaptive_k,
                     token_callback=_callback,
                     print_output=True,
                 )
@@ -941,6 +955,7 @@ def run_interactive_cli(
                 receiver=receiver,
                 enable_async_spec=args.async_spec,
                 spec_window=args.spec_window,
+                adaptive_k=args.adaptive_k,
                 print_output=True,
             )
 
@@ -986,6 +1001,7 @@ def main():
     parser.add_argument("--async-recv", action="store_true", default=False, help="Enable asynchronous token receiver thread")
     parser.add_argument("--async-spec", action="store_true", default=False, help="Enable one-step-ahead speculative execution during network flight")
     parser.add_argument("--spec-window", type=int, default=1, help="In-flight speculative window depth (default: 1, e.g. 1, 2, 3)")
+    parser.add_argument("--adaptive-k", action="store_true", default=False, help="Vary K per round between 2 and --spec-k based on recent acceptance")
     args = parser.parse_args()
 
     model_path = args.model if os.path.exists(args.model) else args.model
@@ -1058,6 +1074,8 @@ def main():
         draft_device=args.draft_device,
         spec_k=args.spec_k,
         enable_cuda_graphs=enable_cuda_graphs,
+        # Verify graphs for every candidate length 2..K+1 (adaptive K / short n-gram drafts stay on the graph path)
+        graph_verify_lengths=list(range(2, args.spec_k + 2)) if args.spec_k > 0 else None,
     )
     node.kv_store.enable_static_cache = enable_static_kv
 
@@ -1103,6 +1121,7 @@ def main():
                 receiver=receiver,
                 enable_async_spec=args.async_spec,
                 spec_window=args.spec_window,
+                adaptive_k=args.adaptive_k,
                 print_output=True,
             )
 
@@ -1137,6 +1156,7 @@ def main():
                     receiver=receiver,
                     enable_async_spec=args.async_spec,
                     spec_window=args.spec_window,
+                    adaptive_k=args.adaptive_k,
                     print_output=True,
                 )
                 if stats["tokens"] > 1:
