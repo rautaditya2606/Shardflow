@@ -137,8 +137,12 @@ End-to-end results after the fixes (every row matches HF greedy token for token)
 - **Prompt dependence:** TPS mostly tracks how predictable the text is for the 0.5B draft. The opening of a well-known explanation is near-perfectly drafted, and the number falls on harder text.
 - **K=8 at 128 tokens:** 16.26 TPS average, below K=4's 20.45. K=8 drafts cost about 87 ms per round, and Node 1 runs the 9-token verify eagerly because its graph was captured for K+1=5.
 
+**Adaptive K (`--adaptive-k`, commit `d341ee9`), measured:**
+- **Config:** K between 2 and 8 (+2 after a fully accepted round, −1 when fewer than half the drafts are accepted), graphs + async on both nodes. Node 1 now captures verify graphs for lengths 2..9 (`--max-spec-k 8`).
+- **Result:** 18.13 TPS average over 128 tokens (21.76 / 18.49 / 14.13; average K 5.9 / 6.3 / 4.2). That is below fixed K=4 (20.45).
+- **Why:** with the draft at about 9 ms per token, each extra draft costs more than it gains. `--adaptive-k` stays off by default, and **fixed K=4 is the best measured setting on T4**. Adaptive K should be revisited once the draft model is faster, using a gentler growth rule.
+
 **Next bottlenecks:**
-0. **Choice of K:** choose K per round from recent acceptance (adaptive K), and let Node 1 capture its verify graph for the K actually used (it currently always captures K=4).
 1. **Draft generation:** still about 9 ms per token for the 0.5B draft on T4. It should be about 3 ms if bandwidth-bound, so it is worth profiling.
 2. **Network:** both nodes were in Iowa but traffic went through an Ohio relay (about 43 ms RTT). A relay in the same region, or a direct connection, would remove most of that.
 3. **Node 0 static cache:** the static-cache attention length should match the real context instead of always being 2048.
