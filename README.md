@@ -22,17 +22,20 @@ Standard distributed inference breaks down over the public internet because wide
 
 **ShardFlow solves this** by combining:
 - **Neural Speculative Decoding ($K=4..8$)**: Proposes multiple tokens in advance on secondary GPUs, multiplying tokens delivered per network round-trip.
+- **Pipelined Speculation (`--async-spec`)**: While one round is on the wire, Node 0 already drafts and sends the next one; Node 1 discards it if the guess was wrong.
+- **CUDA Graphs with Length-Bucketed KV Cache**: Captured decode/verify graphs on both nodes and the drafter, attending only to the cache slots a conversation actually uses.
 - **Zero-Copy TCP Relay**: Bridges NAT firewalls and notebooks with framed raw binary float16 tensor transport (<1.5ms overhead).
 - **Instant Web Chat UI**: Built-in Gradio chat interface with public link sharing, multi-turn memory, and live TPS/TTFT telemetry.
 - **4-bit NF4 Quantization & Zero-RAM Loading**: Run 32B models on free 16GB T4/P100 GPUs without CPU RAM bottlenecks.
 
 ```
-+---------------------------------------------------------------------------------------------+
-|  Benchmark: Qwen2.5-7B (FP16) across 2 Kaggle T4s (Iowa <-> Oregon via Ohio Relay, 86ms RTT) |
-|                                                                                             |
-|  Non-Speculative Baseline:  4.92 TPS  (1.00 token / round)                                  |
-|  ShardFlow Speculative:    28.10 TPS  (4.07 tokens / round)  ===>  5.71x FASTER             |
-+---------------------------------------------------------------------------------------------+
++------------------------------------------------------------------------------------------------+
+|  Benchmark: Qwen2.5-7B (FP16) split across 2 Kaggle sessions (T4) via an EC2 TCP relay (Ohio)   |
+|  3 prompts x 128 tokens, greedy, Qwen2.5-0.5B drafter, K=4                                      |
+|                                                                                                |
+|  Eager speculative decoding:            12.14 TPS avg   (TTFT 617 ms)                          |
+|  + CUDA graphs, async spec, KV buckets: 26.13 TPS avg   (max 29.63, TTFT 167 ms)  ===> 2.15x   |
++------------------------------------------------------------------------------------------------+
 ```
 
 ---
@@ -55,13 +58,19 @@ os.environ["SHARDFLOW_RELAY_PORT"] = "9500"
 !git clone https://github.com/rautaditya2606/Shardflow.git 2>/dev/null || true
 %cd /kaggle/working/Shardflow
 !git pull
+!pip install -q transformers==4.57.1 accelerate safetensors
 
 !python scripts/kaggle_node1.py \
     --model Qwen/Qwen2.5-7B-Instruct \
     --layer-start 14 \
     --layer-end 28 \
-    --device cuda:0
+    --device cuda:0 \
+    --static-kv \
+    --cuda-graphs \
+    --max-spec-k 8
 ```
+
+Node 1 reconnects to the relay on its own after every Node 0 run, so you can leave it running.
 
 ---
 
@@ -79,19 +88,22 @@ os.environ["SHARDFLOW_RELAY_PORT"] = "9500"
 !git clone https://github.com/rautaditya2606/Shardflow.git 2>/dev/null || true
 %cd /kaggle/working/Shardflow
 !git pull
-!pip install -q gradio
+!pip install -q transformers==4.57.1 accelerate safetensors gradio
 
 !python scripts/kaggle_node0.py \
     --model Qwen/Qwen2.5-7B-Instruct \
     --draft-model Qwen/Qwen2.5-0.5B-Instruct \
     --draft-device cuda:1 \
     --spec-k 4 \
+    --cuda-graphs \
     --async-spec \
-    --spec-window 1 \
     --layer-start 0 \
     --layer-end 14 \
+    --web-ui \
     --share
 ```
+
+Both notebooks need the **GPU T4 x2** accelerator and internet enabled. Replace `--web-ui` with `--benchmark` to run the 3-prompt throughput test, or `--cli` for a terminal chat.
 
 **That's it!** Open the generated `https://<id>.gradio.live` link or use the inline notebook widget to chat in real-time.
 
@@ -101,17 +113,15 @@ os.environ["SHARDFLOW_RELAY_PORT"] = "9500"
 
 When Node 0 launches, it serves an interactive streaming chat interface with live telemetry badges on every response:
 
-```markdown
-Hello Aditya! Nice to meet you. How can I assist you with your project today?
-
----
-Speed: 28.10 TPS | TTFT: 183.4 ms | Tokens: 63 in 2.21s | Draft Hit: 65.0% (52/80)
 ```
+Tokens: 128 | TTFT: 133.0 ms | Decode Time: 4.29 s | Speed: 29.63 TPS | Draft Accept Rate: 64.6% (93/144) | Pipelined Rounds Hit: 12/34
+```
+*(Real output from the benchmark run in the table below.)*
 
 ### UI Features:
 - **Real-Time Token Streaming**: Watch tokens appear as they are verified on Node 1.
 - **Multi-Turn Memory**: Automatic chat template formatting preserves full conversation history.
-- **Interactive Controls**: Sliders for Temperature, Top-P, Max Tokens, System Prompt, and Speculative Lookahead Depth ($K$).
+- **Interactive Controls**: Sliders for Temperature, Top-P, Max Tokens, System Prompt, and Speculative Lookahead Depth ($K$). Sampling settings are sent with every frame, so Node 1 samples with exactly what the UI selected.
 - **Alternative CLI Mode**: Prefer terminal? Add `--cli` to chat in a continuous terminal loop.
 - **Benchmark Mode**: Add `--benchmark` to run the automated 3-prompt throughput evaluation.
 
@@ -132,9 +142,35 @@ Speed: 28.10 TPS | TTFT: 183.4 ms | Tokens: 63 in 2.21s | Draft Hit: 65.0% (52/8
 
 ## Performance Benchmarks
 
-### Live WAN Test (Iowa <-> Oregon via Ohio Relay, 86ms RTT)
+### Qwen2.5-7B on 2 Kaggle T4 sessions (November 2026)
 
-Evaluating **Qwen2.5-7B-Instruct** across two separate Google Cloud regions:
+Both Kaggle sessions ran in Council Bluffs, Iowa; traffic goes through the EC2 relay in Ohio (~43 ms network round trip).
+Node 0 holds layers 0..14 on `cuda:0` and the `Qwen2.5-0.5B` drafter on `cuda:1`; Node 1 holds layers 14..28 + LM head.
+`--benchmark` mode: 3 fixed prompts x 128 tokens, greedy decoding.
+
+| Configuration | Avg TPS | Max TPS | Avg TTFT |
+|---|:---:|:---:|:---:|
+| Speculative K=4, eager | 12.14 | 13.83 | 617 ms |
+| + CUDA graphs on Node 0 | 15.96 | 17.71 | 164 ms |
+| + `--async-spec` (pipelined rounds) | 19.90 | 23.02 | 168 ms |
+| + CUDA graphs on Node 1 | 20.45 | 23.30 | 170 ms |
+| + length-bucketed KV cache (current) | **26.13** | **29.63** | 167 ms |
+| Same, `--spec-k 8 --adaptive-k` | 23.88 | 28.76 | 146 ms |
+
+Every K=4 row above produced identical output (same tokens, same 123 rounds, 3.11 tokens per round); each optimization changes speed only.
+
+Per prompt, current configuration (K=4):
+
+| Prompt | Draft Accept | Tokens / Round | Speed |
+|---|:---:|:---:|:---:|
+| Explain quantum entanglement in simple terms. | 60.8% | 3.43 | 29.52 TPS |
+| Write a Python function to compute Fibonacci numbers using dynamic programming. | 64.6% | 3.58 | 29.63 TPS |
+| What are the key advantages of pipeline parallelism for distributed LLM inference? | 38.5% | 2.54 | 19.22 TPS |
+
+**Speed depends mostly on how predictable the text is for the drafter.** Short, well-known answers go much faster: with `--spec-k 8 --max-tokens 64` (measured before the KV-bucket change) the quantum prompt reached **31.12 TPS** (86% of drafts accepted) while the hardest prompt ran at 11.18 TPS. For general use, `--spec-k 4` gave the best average.
+
+<details>
+<summary><strong>Click to view earlier measurements (August 2026, Iowa <-> Oregon, 86ms RTT)</strong></summary>
 
 | Test Prompt Topic | Speculative Drafter | Accept Rate | Generated | Speed | vs Baseline |
 |---|---|:---:|:---:|:---:|:---:|
@@ -142,6 +178,9 @@ Evaluating **Qwen2.5-7B-Instruct** across two separate Google Cloud regions:
 | **Fibonacci Dynamic Programming** | `Qwen2.5-0.5B` ($K=8$) | **39.2%** | 63 tokens | **19.13 TPS** | **3.89x** |
 | **Pipeline Parallelism Advantages** | `Qwen2.5-0.5B` ($K=8$) | **24.4%** | 60 tokens | **13.69 TPS** | **2.78x** |
 | *Non-Speculative Baseline (K=0)* | *None* | *N/A* | *63 tokens* | *4.92 TPS* | *1.00x* |
+
+These were measured over ~63 tokens per prompt, where the opening of an answer is easiest to predict; the 28.10 TPS figure is the single best prompt, and the 3-prompt average was 20.31 TPS.
+</details>
 
 <details>
 <summary><strong>Click to view 14.7B Parameter Scaling Benchmark (Qwen2.5-14B)</strong></summary>
@@ -160,7 +199,7 @@ Even with a **29.4x parameter discrepancy** between drafter (0.5B) and target (1
 </details>
 
 <details>
-<summary><strong>Click to view ShardFlow Architecture Evolution (v1 to v2.1)</strong></summary>
+<summary><strong>Click to view ShardFlow Architecture Evolution (v1 to v2.1, August 2026 measurements)</strong></summary>
 
 | Version | Transport / Pipeline Architecture | Draft Engine | Speculative K | Tok/Round | Quantum TPS | Speedup |
 |---|---|---|:---:|:---:|:---:|:---:|
@@ -205,10 +244,24 @@ graph LR
     N0_GPU0 -->|"Stream Tokens"| Client
 ```
 
-1. **Dual-GPU Drafting**: On Node 0, GPU 1 generates $K$ speculative candidate tokens using a fast draft model (`Qwen2.5-0.5B`) while GPU 0 computes hidden activations for all $K$ candidates in parallel.
-2. **Zero-Copy TCP Forwarding**: Hidden states are framed (`>Q` big-endian length prefix) and piped over TCP without HTTP overhead.
-3. **Causal Speculative Verification**: Node 1 evaluates all candidates in a single forward pass, accepts valid tokens, and rolls back the KV cache to the exact accepted sequence length.
-4. **Clean Multi-Turn Session Reset**: Automatic stop-token detection (`<|im_end|>`, `</s>`, `<|eot_id|>`) halts generation immediately without hallucinations.
+1. **Dual-GPU Drafting**: On Node 0, GPU 1 runs the draft model (`Qwen2.5-0.5B`) to propose $K$ candidate tokens; GPU 0 then runs its layers over the current token plus all $K$ candidates in one pass.
+2. **Zero-Copy TCP Forwarding**: Hidden states are framed (`>Q` big-endian length prefix, plus drafts, round IDs and sampling settings) and piped over plain outbound TCP to the relay, which works inside notebook sandboxes that block tunnels.
+3. **Speculative Verification**: Node 1 runs the rest of the model over all candidates in a single forward pass, accepts the matching prefix plus one bonus token, and rolls the KV cache back to the accepted length on both nodes.
+4. **Pipelined Rounds** (`--async-spec`): Node 0 assumes the in-flight round will be fully accepted, guesses its bonus token, and sends the next round immediately. Node 1 runs it only if that guess was right; otherwise it replies "stale" and Node 0 rolls back.
+5. **CUDA Graphs** (`--cuda-graphs`, `--static-kv`): Decode and verify steps on both nodes and the drafter replay captured graphs. One graph is captured per verify length (up to `--max-spec-k` + 1) and per KV-cache bucket (256/512/1024/2048 slots), so short conversations don't pay for attending to the full cache.
+6. **Correct Stop Tokens**: Generation stops on the tokenizer's own end-of-text / end-of-turn tokens (for Qwen: `<|endoftext|>`, `<|im_end|>`).
+
+### Key Flags
+
+| Flag | Node | What it does |
+|---|:---:|---|
+| `--spec-k N` | 0 | Draft tokens per round (4 is the best measured average on T4) |
+| `--async-spec` | 0 | Pipelined speculation: send the next round while the current one is in flight |
+| `--adaptive-k` | 0 | Vary K per round between 2 and `--spec-k` based on recent acceptance |
+| `--cuda-graphs` | 0, 1 | Capture CUDA graphs (Node 0 enables its static KV cache automatically) |
+| `--static-kv` | 1 | Static KV cache on Node 1 (required for its CUDA graphs) |
+| `--max-spec-k N` | 1 | Largest K Node 0 may send; verify graphs are captured for lengths 2..N+1 |
+| `--benchmark` / `--web-ui` / `--cli` | 0 | Run mode |
 
 ---
 
