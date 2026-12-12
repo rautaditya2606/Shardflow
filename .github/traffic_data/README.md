@@ -2,14 +2,14 @@
 
 This directory stores historical GitHub traffic statistics for **[rautaditya2606/Shardflow](https://github.com/rautaditya2606/Shardflow)**.
 
-**Last Updated**: `2026-12-11 12:13:12 UTC`
+**Last Updated**: `2026-12-12 12:25:16 UTC`
 
 ### 🚀 Lifetime Totals
 
 | Metric | Total Count | Total Uniques |
 | :--- | :--- | :--- |
-| **Git Clones** | **2,273** | **1,387** |
-| **Repository Views** | **191** | **106** |
+| **Git Clones** | **2,292** | **1,401** |
+| **Repository Views** | **192** | **107** |
 
 ### 📁 Data Files
 
@@ -22,6 +22,8 @@ This directory stores historical GitHub traffic statistics for **[rautaditya2606
 
 | Date | Clones | Unique Cloners |
 | :--- | :--- | :--- |
+| 2026-12-11 | 16 | 11 |
+| 2026-12-10 | 3 | 3 |
 | 2026-12-09 | 3 | 3 |
 | 2026-12-08 | 3 | 3 |
 | 2026-12-07 | 16 | 11 |
@@ -34,6 +36,4 @@ This directory stores historical GitHub traffic statistics for **[rautaditya2606
 | 2026-11-30 | 21 | 16 |
 | 2026-11-29 | 4 | 4 |
 | 2026-11-28 | 6 | 6 |
-| 2026-11-27 | 17 | 11 |
-| 2026-11-26 | 18 | 13 |
 
